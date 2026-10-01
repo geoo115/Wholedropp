@@ -7,7 +7,7 @@ payments and driver delivery confirmed by a one-time code.
 
 Go API (Chi, PostgreSQL, Redis) + Next.js frontend, in one repo.
 
-![Go](https://img.shields.io/badge/go-1.25-blue)
+![Go](https://img.shields.io/badge/go-1.27-blue)
 ![Next.js](https://img.shields.io/badge/next.js-15-black)
 ![PostgreSQL](https://img.shields.io/badge/postgres-15-blue)
 
@@ -123,7 +123,7 @@ Browser / Capacitor app
 
 | Layer | Technology |
 |---|---|
-| Backend | Go 1.25, Chi, `database/sql` on the pgx driver, slog |
+| Backend | Go 1.27 (module minimum 1.26), Chi, `database/sql` on the pgx driver, slog |
 | Data | PostgreSQL 15, Redis 7, golang-migrate |
 | Payments | Stripe Checkout + webhooks, Hokodo (B2B credit checks, sandbox) |
 | Frontend | Next.js 15, React 19, TypeScript, Tailwind CSS |
@@ -132,7 +132,7 @@ Browser / Capacitor app
 
 ## Getting started
 
-Prerequisites: Docker, Go 1.25+, Node.js 20+, and a current `psql`
+Prerequisites: Docker, Go 1.26+, Node.js 20+, and a current `psql`
 (15.14+, 16.10+ or 17.6+: the schema dump uses `\restrict`).
 
 ```bash
@@ -241,6 +241,9 @@ Deliberately listed rather than hidden:
 - Phone-OTP login has no SMS provider; it is disabled by default.
 - Frontend: ~350 lint warnings (explicit `any`, unescaped quotes in JSX)
   are tracked as warnings, not yet fixed.
+- `frontend/package.json` uses npm `overrides` to pin patched `postcss`
+  (next@15 bundles an old copy) and `serialize-javascript` (service-worker
+  build tooling). Upgrading to Next 16 would remove the first one.
 
 ## Project structure
 

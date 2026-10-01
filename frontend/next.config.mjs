@@ -1,14 +1,17 @@
 /** @type {import('next').NextConfig} */
-import withPWAInit from 'next-pwa';
+import withPWAInit from '@ducanh2912/next-pwa';
 
+// @ducanh2912/next-pwa is the maintained fork of next-pwa (which depends on
+// an old, vulnerable Workbox). skipWaiting/clientsClaim default to true and
+// Next's build manifests are excluded from precaching by default.
 const withPWA = withPWAInit({
   dest: 'public',
   register: true,
-  skipWaiting: true,
   disable: process.env.NODE_ENV === 'development',
-  importScripts: ['/push-sw.js', '/sync-sw.js'],
-  buildExcludes: [/app-build-manifest.json$/],
   sw: 'service-worker.js',
+  workboxOptions: {
+    importScripts: ['/push-sw.js', '/sync-sw.js'],
+  },
 });
 
 const nextConfig = {
