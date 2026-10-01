@@ -1,0 +1,182 @@
+name: Deploy to Production
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  # GHCR image names must be lowercase.
+  IMAGE_PREFIX: geoo115/wholedropp
+
+jobs:
+  # Gates: images are only built and deployed when every job below is green.
+  test-backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-go@v5
+      with:
+        go-version-file: backend/go.mod
+        cache-dependency-path: backend/go.sum
+    - name: Vet + unit tests (race detector on)
+      run: |
+        go vet ./...
+        go test -short -race ./...
+    - name: golangci-lint (config in backend/.golangci.yml)
+      uses: golangci/golangci-lint-action@v8
+      with:
+        version: v2.14.0
+        working-directory: backend
+
+  # Integration tests start a real PostgreSQL 15 via testcontainers, load
+  # schema.sql + every migration, and exercise the services against it.
+  test-backend-integration:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-go@v5
+      with:
+        go-version-file: backend/go.mod
+        cache-dependency-path: backend/go.sum
+    - name: Integration tests (Docker)
+      run: go test -race -count=1 ./...
+
+  test-frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+        cache: 'npm'
+        cache-dependency-path: frontend/package-lock.json
+    - run: npm ci
+    - run: npm run lint --if-present
+    - run: npm run build
+
+  supply-chain:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-go@v5
+      with:
+        go-version-file: backend/go.mod
+        cache-dependency-path: backend/go.sum
+    - name: govulncheck (Go vulnerability scan)
+      run: |
+        go install golang.org/x/vuln/cmd/govulncheck@latest
+        cd backend && govulncheck ./...
+    - name: gitleaks (secret scan)
+      uses: gitleaks/gitleaks-action@v2
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+        cache: 'npm'
+        cache-dependency-path: frontend/package-lock.json
+    - name: npm audit (high+ only)
+      run: cd frontend && npm audit --audit-level=high
+
+  migrate-dry-run:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_PASSWORD: dryrun
+          POSTGRES_DB: buyinggroup
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s --health-timeout=5s --health-retries=5
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-go@v5
+      with:
+        go-version-file: backend/go.mod
+        cache-dependency-path: backend/go.sum
+    - name: Fresh-install migration drill (schema.sql + migrate up)
+      env:
+        DATABASE_URL: postgres://postgres:dryrun@localhost:5432/buyinggroup?sslmode=disable
+        PGPASSWORD: dryrun
+      run: |
+        psql -h localhost -U postgres -d buyinggroup -v ON_ERROR_STOP=1 -q -f database/schema.sql
+        go run ./cmd/migrate up
+        go run ./cmd/migrate version
+
+  build-and-push:
+    runs-on: ubuntu-latest
+    needs: [test-backend, test-backend-integration, test-frontend, supply-chain, migrate-dry-run]
+    permissions:
+      contents: read
+      packages: write
+    steps:
+    - uses: actions/checkout@v4
+    - uses: docker/setup-buildx-action@v3
+    - uses: docker/login-action@v3
+      with:
+        registry: ${{ env.REGISTRY }}
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    - name: Build + push backend
+      uses: docker/build-push-action@v6
+      with:
+        context: ./backend
+        push: true
+        tags: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-backend:${{ github.sha }},${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-backend:latest
+    - name: Build + push frontend
+      uses: docker/build-push-action@v6
+      with:
+        context: ./frontend
+        push: true
+        tags: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-frontend:${{ github.sha }},${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-frontend:latest
+
+  # Deploys only when started by hand (needs the SSH_* secrets of a real
+  # server); a push to main runs every check and publishes the images.
+  deploy:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    steps:
+    - uses: actions/checkout@v4
+
+    # SSH with a deploy key (no passwords). ssh-keyscan trusts the host key on
+    # first use; pinning it in an SSH_KNOWN_HOSTS secret would be stricter.
+    - name: Start SSH agent
+      uses: webfactory/ssh-agent@v0.9.0
+      with:
+        ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}
+
+    - name: Add host key
+      run: |
+        mkdir -p ~/.ssh
+        ssh-keyscan -H "${{ secrets.SSH_HOST }}" >> ~/.ssh/known_hosts
+
+    - name: Atomic pull + restart (no on-host compilation)
+      env:
+        IMAGE_TAG: ${{ github.sha }}
+      run: |
+        ssh -p "${{ secrets.SSH_PORT || '22' }}" "${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}" << EOF
+          set -euo pipefail
+          cd ~/buying-group-platform
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ${{ env.REGISTRY }} -u "${{ github.actor }}" --password-stdin
+          IMAGE_TAG=$IMAGE_TAG docker compose pull backend frontend
+          IMAGE_TAG=$IMAGE_TAG docker compose up -d --no-build --remove-orphans backend frontend
+          docker image prune -f
+          docker ps
+        EOF

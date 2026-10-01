@@ -1,0 +1,151 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  backend:
+    image: ghcr.io/geoo115/wholedropp-backend:${IMAGE_TAG:-latest}
+    build: ./backend
+    restart: always
+    logging: *default-logging
+    mem_limit: 512m
+    cpus: 1.0
+    # Bound to localhost: public traffic goes through Caddy (:80/:443), which
+    # is also the only proxy the API trusts for X-Forwarded-For.
+    ports:
+      - "127.0.0.1:8080:8080"
+    env_file:
+      - ./.env
+    environment:
+      # Override DATABASE_URL to use docker service name 'db'
+      - DATABASE_URL=postgres://postgres:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/buyinggroup?sslmode=disable
+      - DB_URI=postgres://postgres:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/buyinggroup?sslmode=disable # Keeping for compatibility just in case
+      - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS:-http://localhost:3000}
+      - PORT=8080
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    networks:
+      - wholedropp_network
+
+  frontend:
+    image: ghcr.io/geoo115/wholedropp-frontend:${IMAGE_TAG:-latest}
+    build:
+      context: ./frontend
+      args:
+        NEXT_PUBLIC_MAPTILER_KEY: ${NEXT_PUBLIC_MAPTILER_KEY}
+    restart: always
+    logging: *default-logging
+    mem_limit: 512m
+    cpus: 1.0
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      - NODE_ENV=production
+      - API_URL=http://backend:8080
+      # Public URL for client-side fetches (reverse proxy handles /api routing)
+      - NEXT_PUBLIC_API_URL=/api
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:3000"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    networks:
+      - wholedropp_network
+
+  db:
+    image: postgres:15-alpine
+    restart: always
+    logging: *default-logging
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      - POSTGRES_DB=buyinggroup
+    # Localhost only, for running migrations/seeds from the host.
+    ports:
+      - "127.0.0.1:5435:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d buyinggroup"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - wholedropp_network
+
+  redis:
+    image: redis:7-alpine
+    restart: always
+    logging: *default-logging
+    # No published port: Redis has no password and is only used by the API
+    # over the Docker network.
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    volumes:
+      - redis_data:/data
+    networks:
+      - wholedropp_network
+  caddy:
+    image: caddy:2-alpine
+    restart: always
+    logging: *default-logging
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile
+    command: caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+    depends_on:
+      frontend:
+        condition: service_started
+      backend:
+        condition: service_healthy
+    networks:
+      - wholedropp_network
+
+  # Local LLM for voice ordering (opt-in: not started by default).
+  # Usage: docker compose --profile local-ai up -d
+  #   ollama pull llama3.1   (or qwen2.5:8b)
+  #   OPENAI_BASE_URL=http://ollama:11434/v1 OPENAI_MODEL=llama3.1
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    profiles: ["local-ai"]
+    ports:
+      - "127.0.0.1:11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    networks:
+      - wholedropp_network
+
+volumes:
+  postgres_data:
+  redis_data:
+  ollama_data:
+
+
+networks:
+  wholedropp_network:
+    driver: bridge

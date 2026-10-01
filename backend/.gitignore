@@ -1,0 +1,59 @@
+# =============================================================================
+# Backend .gitignore (Go)
+# =============================================================================
+
+# Binaries for programs and plugins
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+bin/
+dist/
+
+# Test binary, built with `go test -c`
+*.test
+
+# Output of the go coverage tool
+*.out
+coverage/
+
+# Dependency directories
+vendor/
+
+# Go workspace file
+go.work
+
+# Environment variables (CRITICAL - Contains sensitive data)
+# .env
+.env.local
+.env.production
+*.env
+
+# Logs
+*.log
+logs/
+
+# Database files (development)
+*.db
+*.sqlite
+*.sqlite3
+
+# Uploads directory (if storing files locally)
+uploads/
+tmp/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Build output
+/cmd/api/api
+/cmd/seed/seed
+/cmd/verify_db/verify_db

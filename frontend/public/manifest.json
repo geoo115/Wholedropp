@@ -1,0 +1,57 @@
+{
+    "name": "Wholedropp - B2B Wholesale",
+    "short_name": "Wholedropp",
+    "description": "Trade prices for UK retailers",
+    "start_url": "/?source=pwa",
+    "display": "standalone",
+    "background_color": "#ffffff",
+    "theme_color": "#1e40af",
+    "orientation": "portrait-primary",
+    "icons": [
+        {
+            "src": "/icons/icon-192x192.png",
+            "sizes": "192x192",
+            "type": "image/png",
+            "purpose": "any maskable"
+        },
+        {
+            "src": "/icons/icon-512x512.png",
+            "sizes": "512x512",
+            "type": "image/png",
+            "purpose": "any maskable"
+        }
+    ],
+    "screenshots": [
+        {
+            "src": "/screenshots/home.png",
+            "sizes": "750x1334",
+            "type": "image/png"
+        }
+    ],
+    "shortcuts": [
+        {
+            "name": "Browse Products",
+            "url": "/products",
+            "icons": [
+                {
+                    "src": "/icons/products.png",
+                    "sizes": "96x96"
+                }
+            ]
+        },
+        {
+            "name": "My Orders",
+            "url": "/dashboard/orders",
+            "icons": [
+                {
+                    "src": "/icons/orders.png",
+                    "sizes": "96x96"
+                }
+            ]
+        }
+    ],
+    "categories": [
+        "business",
+        "shopping"
+    ]
+}

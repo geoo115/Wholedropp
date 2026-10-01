@@ -1,0 +1,70 @@
+# =============================================================================
+# Root .gitignore for Wholedropp B2B Platform
+# =============================================================================
+
+# Dependencies
+node_modules/
+**/node_modules/
+vendor/
+
+# Environment files (CRITICAL - Contains sensitive data)
+.env
+.env.local
+.env.*.local
+*.env
+frontend/.env.production
+frontend/.env.production.bak
+
+# IDE and Editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+*.bak
+*.bak2
+*.darkbak
+
+# Clean / Build Artifacts
+dist/
+build/
+bin/
+frontend/.next/
+frontend/out/
+backend/buyinggroup
+backend/main
+backend/fixdb
+backend/genvapid
+
+# Brain/Artifacts directory (development only)
+
+# OS generated files
+Thumbs.db
+.DS_Store
+
+# Misc
+calculate_bbox.py
+logo.svg
+logo-white.svg
+vectorized.svg
+output_test_*.txt
+*.tar.gz
+backend/api
+
+# Deployment scripts and artifacts
+*.exp
+*_output.txt
+*.zip

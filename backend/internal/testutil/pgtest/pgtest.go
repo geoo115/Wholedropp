@@ -1,0 +1,174 @@
+// Package pgtest gives integration tests a real PostgreSQL 15 with the
+// production schema and every migration applied.
+//
+// One container is started per test binary; each test then gets its own
+// database cloned from a migrated template, so tests are isolated and
+// can run in parallel without paying the schema cost again.
+//
+// Tests using it are skipped under `go test -short`.
+package pgtest
+
+import (
+	"bufio"
+	"context"
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/golang-migrate/migrate/v4"
+	_ "github.com/golang-migrate/migrate/v4/database/postgres"
+	_ "github.com/golang-migrate/migrate/v4/source/file"
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/modules/postgres"
+	"github.com/testcontainers/testcontainers-go/wait"
+)
+
+const templateDB = "app_template"
+
+var (
+	once     sync.Once
+	adminDSN string // connects to the "postgres" maintenance DB
+	baseDSN  string // DSN with a %s placeholder for the database name
+	initErr  error
+	dbSeq    atomic.Int64
+)
+
+// New returns a connection to a fresh, fully migrated database.
+func New(t *testing.T) *sql.DB {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("integration test: needs Docker (run without -short)")
+	}
+
+	once.Do(start)
+	if initErr != nil {
+		t.Fatalf("pgtest: %v", initErr)
+	}
+
+	name := fmt.Sprintf("t_%d_%d", os.Getpid(), dbSeq.Add(1))
+	admin, err := sql.Open("pgx", adminDSN)
+	if err != nil {
+		t.Fatalf("pgtest: open admin: %v", err)
+	}
+	defer admin.Close()
+	if _, err := admin.Exec(fmt.Sprintf(`CREATE DATABASE %s TEMPLATE %s`, name, templateDB)); err != nil {
+		t.Fatalf("pgtest: clone template: %v", err)
+	}
+
+	db, err := sql.Open("pgx", fmt.Sprintf(baseDSN, name))
+	if err != nil {
+		t.Fatalf("pgtest: open test db: %v", err)
+	}
+	db.SetMaxOpenConns(25)
+	t.Cleanup(func() { db.Close() })
+	return db
+}
+
+func start() {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	root, err := backendRoot()
+	if err != nil {
+		initErr = err
+		return
+	}
+	schema, err := psqlCompatibleSchema(filepath.Join(root, "database", "schema.sql"))
+	if err != nil {
+		initErr = err
+		return
+	}
+
+	ctr, err := postgres.Run(ctx, "postgres:15-alpine",
+		postgres.WithDatabase(templateDB),
+		postgres.WithUsername("postgres"),
+		postgres.WithPassword("postgres"),
+		postgres.WithInitScripts(schema),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("database system is ready to accept connections").
+				WithOccurrence(2).WithStartupTimeout(2*time.Minute)),
+	)
+	if err != nil {
+		initErr = fmt.Errorf("start postgres container: %w", err)
+		return
+	}
+	// The container is removed by the testcontainers reaper when the test
+	// binary exits.
+
+	host, err := ctr.Host(ctx)
+	if err != nil {
+		initErr = err
+		return
+	}
+	port, err := ctr.MappedPort(ctx, "5432/tcp")
+	if err != nil {
+		initErr = err
+		return
+	}
+	baseDSN = fmt.Sprintf("postgres://postgres:postgres@%s:%s/%%s?sslmode=disable", host, port.Port())
+	adminDSN = fmt.Sprintf(baseDSN, "postgres")
+
+	m, err := migrate.New("file://"+filepath.Join(root, "database", "migrations"), fmt.Sprintf(baseDSN, templateDB))
+	if err != nil {
+		initErr = fmt.Errorf("init migrations: %w", err)
+		return
+	}
+	if err := m.Up(); err != nil && err != migrate.ErrNoChange {
+		initErr = fmt.Errorf("apply migrations: %w", err)
+		return
+	}
+	// Release the template's connections so it can be cloned.
+	if srcErr, dbErr := m.Close(); srcErr != nil || dbErr != nil {
+		initErr = fmt.Errorf("close migrator: %v %v", srcErr, dbErr)
+	}
+}
+
+// backendRoot locates the backend module directory from this file's path.
+func backendRoot() (string, error) {
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		return "", fmt.Errorf("cannot resolve pgtest source path")
+	}
+	// file = <root>/internal/testutil/pgtest/pgtest.go
+	return filepath.Clean(filepath.Join(filepath.Dir(file), "..", "..", "..")), nil
+}
+
+// psqlCompatibleSchema copies schema.sql without the \restrict lines that
+// pg_dump 17.6+ emits, which the psql shipped in postgres:15 rejects.
+func psqlCompatibleSchema(path string) (string, error) {
+	in, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer in.Close()
+
+	out, err := os.CreateTemp("", "schema-*.sql")
+	if err != nil {
+		return "", err
+	}
+	defer out.Close()
+
+	sc := bufio.NewScanner(in)
+	sc.Buffer(make([]byte, 1024*1024), 1024*1024)
+	w := bufio.NewWriter(out)
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, `\restrict`) || strings.HasPrefix(line, `\unrestrict`) {
+			continue
+		}
+		w.WriteString(line)
+		w.WriteByte('\n')
+	}
+	if err := sc.Err(); err != nil {
+		return "", err
+	}
+	return out.Name(), w.Flush()
+}
