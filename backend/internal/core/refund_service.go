@@ -159,9 +159,13 @@ func (s *RefundService) CreateRefund(ctx context.Context, userID int, req Refund
 	// Validate items and calculate the refund. Amounts include the VAT the
 	// buyer paid on those units, computed in pence.
 	var totalP int64
-	validatedItems := make([]RefundItem, 0, len(req.Items))
+	items, err := mergeRefundItems(req.Items)
+	if err != nil {
+		return nil, err
+	}
+	validatedItems := make([]RefundItem, 0, len(items))
 
-	for _, item := range req.Items {
+	for _, item := range items {
 		var orderItem struct {
 			ProductID  int
 			Quantity   int
@@ -193,15 +197,20 @@ func (s *RefundService) CreateRefund(ctx context.Context, userID int, req Refund
 
 		// Units already refunded (or being refunded) cannot be refunded again.
 		refundable := orderItem.Quantity - alreadyRefunded
-		if item.Quantity <= 0 || item.Quantity > refundable {
+		if item.Quantity > refundable {
 			return nil, apperrors.BadRequestf(
 				"Invalid quantity for product %s: requested %d, refundable %d",
 				orderItem.Name, item.Quantity, refundable,
 			)
 		}
 
-		netP := ToMinorUnits(orderItem.UnitPrice) * int64(item.Quantity)
-		lineP := netP + MulRatePence(netP, vatRate)
+		// What this refund adds to those before it: rounding the VAT of each
+		// one alone could give back more than was paid.
+		grossP := func(units int) int64 {
+			netP := ToMinorUnits(orderItem.UnitPrice) * int64(units)
+			return netP + MulRatePence(netP, vatRate)
+		}
+		lineP := grossP(alreadyRefunded+item.Quantity) - grossP(alreadyRefunded)
 		totalP += lineP
 		itemTotal := FromMinorUnits(lineP)
 
@@ -270,6 +279,26 @@ func (s *RefundService) CreateRefund(ctx context.Context, userID int, req Refund
 	s.logger.LogRefund("created", refund.ID, refund.OrderID, refund.Amount, string(refund.Reason))
 
 	return &refund, nil
+}
+
+// mergeRefundItems puts the lines of one product together, so that the check
+// against what was ordered sees all of its units at once.
+func mergeRefundItems(items []RefundItemRequest) ([]RefundItemRequest, error) {
+	var merged []RefundItemRequest
+	at := map[int]int{}
+	for _, item := range items {
+		if item.Quantity <= 0 {
+			return nil, apperrors.BadRequestf("Invalid quantity for product %d: %d", item.ProductID, item.Quantity)
+		}
+		i, ok := at[item.ProductID]
+		if !ok {
+			at[item.ProductID] = len(merged)
+			merged = append(merged, item)
+			continue
+		}
+		merged[i].Quantity += item.Quantity
+	}
+	return merged, nil
 }
 
 // GetRefund returns a refund by ID

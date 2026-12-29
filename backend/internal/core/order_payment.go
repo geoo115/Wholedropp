@@ -166,11 +166,16 @@ func (s *OrderService) MarkCardPaymentAttemptFailed(ctx context.Context, orderID
 }
 
 // ExpireCardCheckout releases an unpaid card order whose Checkout Session
-// expired. Paid or already-cancelled orders are left untouched.
-func (s *OrderService) ExpireCardCheckout(ctx context.Context, orderID int) error {
+// expired. Paid or already-cancelled orders are left untouched, and so is one
+// whose buyer has opened a newer session since. An empty sessionID stands for
+// whatever session the order has.
+func (s *OrderService) ExpireCardCheckout(ctx context.Context, orderID int, sessionID string) error {
 	err := s.cancelOrder(ctx, orderID, "Card checkout expired", "expired", func(o lockedOrder) error {
 		if o.PaymentMethod != "card" || o.PaymentStatus == "paid" {
 			return errNothingToDo
+		}
+		if sessionID != "" && o.SessionID != "" && sessionID != o.SessionID {
+			return errNothingToDo // the buyer can still pay on the newer one
 		}
 		return nil
 	})
@@ -198,7 +203,7 @@ func (s *OrderService) ExpireAbandonedCardOrders(ctx context.Context) (int, erro
 
 	expired := 0
 	for _, id := range ids {
-		if err := s.ExpireCardCheckout(ctx, id); err != nil {
+		if err := s.ExpireCardCheckout(ctx, id, ""); err != nil {
 			return expired, fmt.Errorf("expire order %d: %w", id, err)
 		}
 		expired++
@@ -227,7 +232,7 @@ func (s *OrderService) CancelOrder(ctx context.Context, userID int, orderID int)
 func (s *OrderService) CancelOrderAdmin(ctx context.Context, orderID int) error {
 	return s.cancelOrder(ctx, orderID, "Order cancelled by admin", "", func(o lockedOrder) error {
 		switch {
-		case o.Status == "delivered" || o.Status == "completed":
+		case o.Status == "delivered" || o.Status == "completed" || o.Status == "refunded":
 			return ErrOrderNotCancellable
 		case o.PaymentMethod == "card" && o.PaymentStatus == "paid":
 			return ErrOrderAlreadyPaid
@@ -243,6 +248,7 @@ type lockedOrder struct {
 	PaymentMethod string
 	PaymentStatus string
 	TotalAmount   float64
+	SessionID     string // the newest Stripe Checkout Session
 }
 
 var errNothingToDo = errors.New("nothing to do")
@@ -261,10 +267,11 @@ func (s *OrderService) cancelOrder(ctx context.Context, orderID int, reason, new
 
 	var o lockedOrder
 	err = tx.QueryRowContext(ctx, `
-		SELECT user_id, vendor_id, status, COALESCE(payment_method, ''), COALESCE(payment_status, 'pending'), COALESCE(total_amount, 0)
+		SELECT user_id, vendor_id, status, COALESCE(payment_method, ''), COALESCE(payment_status, 'pending'), COALESCE(total_amount, 0),
+		       COALESCE(stripe_checkout_session_id, '')
 		FROM orders WHERE id = $1
 		FOR UPDATE
-	`, orderID).Scan(&o.UserID, &o.VendorID, &o.Status, &o.PaymentMethod, &o.PaymentStatus, &o.TotalAmount)
+	`, orderID).Scan(&o.UserID, &o.VendorID, &o.Status, &o.PaymentMethod, &o.PaymentStatus, &o.TotalAmount, &o.SessionID)
 	if err == sql.ErrNoRows {
 		return ErrOrderNotFound
 	}

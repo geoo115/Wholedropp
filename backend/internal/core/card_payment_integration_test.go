@@ -81,7 +81,7 @@ func TestCardPayment_ExpiryReleasesStockOnce(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := svc.ExpireCardCheckout(context.Background(), order.ID); err != nil {
+			if err := svc.ExpireCardCheckout(context.Background(), order.ID, ""); err != nil {
 				t.Errorf("ExpireCardCheckout: %v", err)
 			}
 		}()
@@ -105,7 +105,7 @@ func TestCardPayment_ExpiryNeverTouchesPaidOrders(t *testing.T) {
 	if err := svc.ConfirmCardPayment(ctx, order.ID, "pi_ok"); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.ExpireCardCheckout(ctx, order.ID); err != nil {
+	if err := svc.ExpireCardCheckout(ctx, order.ID, ""); err != nil {
 		t.Fatal(err)
 	}
 	if got := scalar[int](t, db, `SELECT stock_qty FROM products WHERE id = $1`, productID); got != 7 {

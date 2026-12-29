@@ -23,7 +23,7 @@ func (f *fakeCardPayments) MarkCardPaymentAttemptFailed(context.Context, int) er
 	f.failed++
 	return nil
 }
-func (f *fakeCardPayments) ExpireCardCheckout(context.Context, int) error {
+func (f *fakeCardPayments) ExpireCardCheckout(context.Context, int, string) error {
 	f.expired++
 	return nil
 }

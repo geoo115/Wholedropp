@@ -32,6 +32,7 @@ var (
 	ErrUnauthorized        = errors.New("unauthorized")
 	ErrInvalidOTP          = errors.New("invalid or expired OTP")
 	ErrOrderNotDeliverable = errors.New("order cannot be delivered in current status")
+	ErrOrderNotPaid        = errors.New("card order is not paid yet")
 )
 
 // IsCheckoutRejection reports whether err is a business reason for
@@ -209,7 +210,7 @@ func (s *OrderService) priceItems(ctx context.Context, vendorID int, items []Sim
 		if item.Quantity < minQty {
 			return nil, fmt.Errorf("%w: product %d minimum order quantity is %d", ErrInvalidQuantity, item.ProductID, minQty)
 		}
-		if maxQty.Valid && item.Quantity > int(maxQty.Int64) {
+		if maxQty.Int64 > 0 && item.Quantity > int(maxQty.Int64) {
 			return nil, fmt.Errorf("%w: product %d maximum order quantity is %d", ErrInvalidQuantity, item.ProductID, maxQty.Int64)
 		}
 		lines = append(lines, orderLine{ProductID: item.ProductID, Quantity: item.Quantity, UnitPrice: price})
@@ -456,7 +457,29 @@ type SimpleItem struct {
 }
 
 // CreateOrderFromItemList handles one-tap ordering
-func (s *OrderService) CreateOrderFromItemList(ctx context.Context, userID int, vendorID int, items []SimpleItem) (*Order, error) {
+//
+// It goes through the cart. When the order is refused, the buyer gets back what
+// they had in it from this vendor.
+func (s *OrderService) CreateOrderFromItemList(ctx context.Context, userID int, vendorID int, items []SimpleItem) (_ *Order, err error) {
+	checkoutReq, err := s.savedCheckout(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	checkoutReq.VendorID = vendorID
+
+	before, err := s.cartService.vendorItems(ctx, userID, vendorID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err == nil {
+			return
+		}
+		if restoreErr := s.cartService.restoreVendorItems(context.WithoutCancel(ctx), userID, vendorID, before); restoreErr != nil {
+			err = errors.Join(err, fmt.Errorf("restore cart: %w", restoreErr))
+		}
+	}()
+
 	// 1. Clear existing items for this vendor
 	if err := s.cartService.ClearVendorItems(ctx, userID, vendorID); err != nil {
 		return nil, fmt.Errorf("failed to clear cart: %w", err)
@@ -470,41 +493,40 @@ func (s *OrderService) CreateOrderFromItemList(ctx context.Context, userID int, 
 		}
 	}
 
-	// 3. Check out with the buyer's saved preferences.
-
-	var pref struct {
-		DefaultAddress        string
-		DefaultPaymentMethod  string
-		DefaultDeliveryMethod string
-	}
-
-	err := s.db.QueryRowContext(ctx, `
-		SELECT default_delivery_address, default_payment_method, default_delivery_method 
-		FROM user_preferences WHERE user_id = $1
-	`, userID).Scan(&pref.DefaultAddress, &pref.DefaultPaymentMethod, &pref.DefaultDeliveryMethod)
-
-	if err == sql.ErrNoRows {
-		return nil, ErrPreferencesNotSet
-	} else if err != nil {
-		return nil, err
-	}
-
-	checkoutReq := CheckoutRequest{
-		VendorID:        vendorID,
-		DeliveryMethod:  pref.DefaultDeliveryMethod,
-		PaymentMethod:   pref.DefaultPaymentMethod,
-		DeliveryAddress: pref.DefaultAddress,
-	}
-
-	// Fallback defaults if preferences are missing (though basic validation should happen)
-	if checkoutReq.DeliveryMethod == "" {
-		checkoutReq.DeliveryMethod = "delivery"
-	}
-	if checkoutReq.PaymentMethod == "" {
-		checkoutReq.PaymentMethod = "credit_line"
-	} // most common
-
+	// 3. Check out
 	return s.CreateOrderFromCart(ctx, userID, checkoutReq)
+}
+
+// savedCheckout reads how the buyer wants orders paid and delivered without
+// being asked. Whatever cannot be used here counts as not set: an order must
+// never get a payment method that the checkout does not know, because then
+// nobody would check or charge the credit line.
+func (s *OrderService) savedCheckout(ctx context.Context, userID int) (CheckoutRequest, error) {
+	var req CheckoutRequest
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COALESCE(concat_ws(', ', a.line1, NULLIF(a.line2, ''), a.city, a.postcode), ''),
+		       COALESCE(p.default_payment_method, ''), COALESCE(p.default_delivery_method, 'delivery')
+		FROM user_preferences p
+		LEFT JOIN user_addresses a ON a.id = p.default_delivery_address_id AND a.user_id = p.user_id
+		WHERE p.user_id = $1 AND p.save_preferences
+	`, userID).Scan(&req.DeliveryAddress, &req.PaymentMethod, &req.DeliveryMethod)
+	if err == sql.ErrNoRows {
+		return req, ErrPreferencesNotSet
+	}
+	if err != nil {
+		return req, err
+	}
+	switch req.PaymentMethod {
+	case "credit": // the name in the preferences
+		req.PaymentMethod = "credit_line"
+	case "credit_line", "card":
+	default:
+		return req, fmt.Errorf("%w: payment by %q is not possible here", ErrPreferencesNotSet, req.PaymentMethod)
+	}
+	if req.DeliveryMethod == "delivery" && req.DeliveryAddress == "" {
+		return req, fmt.Errorf("%w: no delivery address is saved", ErrPreferencesNotSet)
+	}
+	return req, nil
 }
 
 // GetOrder returns an order by ID (with ownership check)
@@ -699,7 +721,11 @@ func (s *OrderService) updateStatus(ctx context.Context, orderID int, newStatus 
 
 	var current string
 	var owner int
-	err := s.db.QueryRowContext(ctx, `SELECT status, vendor_id FROM orders WHERE id = $1`, orderID).Scan(&current, &owner)
+	var unpaidCard bool
+	err := s.db.QueryRowContext(ctx, `
+		SELECT status, vendor_id, COALESCE(payment_method, '') = 'card' AND COALESCE(payment_status, 'pending') <> 'paid'
+		FROM orders WHERE id = $1
+	`, orderID).Scan(&current, &owner, &unpaidCard)
 	if err == sql.ErrNoRows || (err == nil && vendorID > 0 && owner != vendorID) {
 		return ErrOrderNotFound
 	}
@@ -708,6 +734,9 @@ func (s *OrderService) updateStatus(ctx context.Context, orderID int, newStatus 
 	}
 	if !IsValidStatusTransition(current, newStatus) {
 		return fmt.Errorf("%w: %s -> %s", ErrInvalidStatusTransition, current, newStatus)
+	}
+	if unpaidCard {
+		return ErrOrderNotPaid
 	}
 
 	res, err := s.db.ExecContext(ctx, `
@@ -747,14 +776,16 @@ func (s *OrderService) CompleteDelivery(ctx context.Context, in DeliveryCompleti
 	defer tx.Rollback()
 
 	var storedOTP, status string
+	var unpaidCard bool
 	var vendorID, userID int
 	var vendorPayout float64
 	var assignedDriverID sql.NullInt64
 	err = tx.QueryRowContext(ctx, `
-		SELECT COALESCE(delivery_otp, ''), status, vendor_id, user_id, COALESCE(vendor_payout, 0), assigned_driver_id
+		SELECT COALESCE(delivery_otp, ''), status, vendor_id, user_id, COALESCE(vendor_payout, 0), assigned_driver_id,
+		       COALESCE(payment_method, '') = 'card' AND COALESCE(payment_status, 'pending') <> 'paid'
 		FROM orders WHERE id = $1
 		FOR UPDATE
-	`, in.OrderID).Scan(&storedOTP, &status, &vendorID, &userID, &vendorPayout, &assignedDriverID)
+	`, in.OrderID).Scan(&storedOTP, &status, &vendorID, &userID, &vendorPayout, &assignedDriverID, &unpaidCard)
 	if err == sql.ErrNoRows {
 		return ErrOrderNotFound
 	}
@@ -770,6 +801,9 @@ func (s *OrderService) CompleteDelivery(ctx context.Context, in DeliveryCompleti
 	}
 	if storedOTP == "" || subtle.ConstantTimeCompare([]byte(storedOTP), []byte(in.OTP)) != 1 {
 		return ErrInvalidOTP
+	}
+	if unpaidCard { // else the vendor would be credited with money nobody paid
+		return ErrOrderNotPaid
 	}
 
 	res, err := tx.ExecContext(ctx, `
@@ -981,7 +1015,7 @@ func (s *OrderService) scanOrders(rows *sql.Rows) ([]Order, error) {
 		}
 		orders = append(orders, o)
 	}
-	return orders, nil
+	return orders, rows.Err()
 }
 
 // rowQueryer is satisfied by both *sql.DB and *sql.Tx.

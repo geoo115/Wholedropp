@@ -416,7 +416,7 @@ func respondStatusUpdateError(w http.ResponseWriter, r *http.Request, err error)
 	case errors.Is(err, core.ErrOrderNotFound):
 		respondError(w, http.StatusNotFound, "Order not found")
 	case errors.Is(err, core.ErrInvalidStatusTransition), errors.Is(err, core.ErrUseDeliveryConfirmation),
-		errors.Is(err, core.ErrOrderAlreadyPaid), errors.Is(err, core.ErrOrderCancelled):
+		errors.Is(err, core.ErrOrderAlreadyPaid), errors.Is(err, core.ErrOrderCancelled), errors.Is(err, core.ErrOrderNotPaid):
 		respondError(w, http.StatusConflict, err.Error())
 	default:
 		logger.FromContext(r.Context()).Error("order status update failed", "error", err)

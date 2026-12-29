@@ -3,7 +3,6 @@ package core
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 
 	"github.com/buyinggroup/platform/internal/cache"
@@ -85,7 +84,7 @@ func (s *CartService) AddItem(ctx context.Context, userID int, productID int, va
 	)
 
 	if err == sql.ErrNoRows {
-		return nil, errors.New("product not found or unavailable")
+		return nil, fmt.Errorf("%w or unavailable", ErrProductNotFound)
 	} else if err != nil {
 		return nil, err
 	}
@@ -102,7 +101,7 @@ func (s *CartService) AddItem(ctx context.Context, userID int, productID int, va
 		`, *variantID, productID).Scan(&variant.ID, &variant.Price, &variant.StockQty, &variant.Name)
 
 		if err == sql.ErrNoRows {
-			return nil, errors.New("variant not found or unavailable")
+			return nil, fmt.Errorf("%w: variant not found or unavailable", ErrProductNotFound)
 		} else if err != nil {
 			return nil, err
 		}
@@ -114,13 +113,13 @@ func (s *CartService) AddItem(ctx context.Context, userID int, productID int, va
 
 	// Validate quantity
 	if quantity < product.MinOrderQty {
-		return nil, fmt.Errorf("minimum order quantity for %s is %d", product.Name, product.MinOrderQty)
+		return nil, fmt.Errorf("%w: minimum order quantity for %s is %d", ErrInvalidQuantity, product.Name, product.MinOrderQty)
 	}
 	if product.MaxOrderQty > 0 && quantity > product.MaxOrderQty { // 0 = no limit
-		return nil, fmt.Errorf("maximum order quantity for %s is %d", product.Name, product.MaxOrderQty)
+		return nil, fmt.Errorf("%w: maximum order quantity for %s is %d", ErrInvalidQuantity, product.Name, product.MaxOrderQty)
 	}
 	if quantity > finalStock {
-		return nil, fmt.Errorf("only %d units available in stock", finalStock)
+		return nil, fmt.Errorf("%w: only %d units available", ErrInsufficientStock, finalStock)
 	}
 
 	// Volume tiers apply to base products only; a variant uses its own price.
@@ -225,6 +224,45 @@ func (s *CartService) ClearVendorItems(ctx context.Context, userID int, vendorID
 		WHERE cart_id = $1 AND vendor_id = $2
 	`, cart.ID, vendorID)
 	return err
+}
+
+// vendorItems returns what the buyer has in the cart from one vendor.
+func (s *CartService) vendorItems(ctx context.Context, userID, vendorID int) ([]CartItem, error) {
+	cart, err := s.GetOrCreateCart(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	for _, vc := range cart.VendorCarts {
+		if vc.VendorID == vendorID {
+			return vc.Items, nil
+		}
+	}
+	return nil, nil
+}
+
+// restoreVendorItems makes items all that the cart holds from one vendor.
+func (s *CartService) restoreVendorItems(ctx context.Context, userID, vendorID int, items []CartItem) error {
+	cart, err := s.GetOrCreateCart(ctx, userID)
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM cart_items WHERE cart_id = $1 AND vendor_id = $2`, cart.ID, vendorID); err != nil {
+		return err
+	}
+	for _, it := range items {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO cart_items (cart_id, product_id, variant_id, vendor_id, quantity, unit_price, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+		`, cart.ID, it.ProductID, it.VariantID, vendorID, it.Quantity, it.UnitPrice, it.CreatedAt); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // ValidateCheckout validates that a vendor sub-cart meets requirements
@@ -359,12 +397,13 @@ func (s *CartService) buildVendorSubCarts(items []CartItem) []VendorSubCart {
 		}
 
 		vc.Items = append(vc.Items, item)
-		vc.Subtotal += item.UnitPrice * float64(item.Quantity)
+		// In pence, as the order itself: sums of floats miss an exact minimum.
+		vc.Subtotal = FromMinorUnits(ToMinorUnits(vc.Subtotal) + ToMinorUnits(item.UnitPrice)*int64(item.Quantity))
 	}
 
 	var result []VendorSubCart
 	for _, vc := range vendorMap {
-		vc.MeetsMinimum = vc.Subtotal >= vc.MinOrderValue
+		vc.MeetsMinimum = ToMinorUnits(vc.Subtotal) >= ToMinorUnits(vc.MinOrderValue)
 		if !vc.MeetsMinimum {
 			vc.AmountNeeded = vc.MinOrderValue - vc.Subtotal
 		}

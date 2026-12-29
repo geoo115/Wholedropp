@@ -179,23 +179,24 @@ func (s *DriverService) UpdateNotificationPreferences(prefs DriverNotificationPr
 	return nil
 }
 
-// GetDelivery returns details for a specific delivery assigned to a driver
+// GetDelivery returns details for a specific delivery assigned to a driver.
+// It leaves out the delivery code: the customer reads that out at the door, and
+// a driver who had it could confirm a delivery that never took place.
 func (s *DriverService) GetDelivery(driverID int, deliveryID int) (*Order, error) {
 	var o Order
 	var customerName, customerPhone, customerAddress sql.NullString
-	var deliveryOTP sql.NullString
 
 	err := s.db.QueryRow(`
 		SELECT o.id, o.order_number, o.user_id, COALESCE(u.business_name, ''), COALESCE(u.phone, ''), COALESCE(u.delivery_address, ''),
 		       o.vendor_id, o.status, COALESCE(o.total_amount, 0), COALESCE(o.delivery_fee, 0), COALESCE(o.delivery_address, ''),
-		       o.delivery_otp, COALESCE(o.delivery_notes, ''), o.created_at, o.updated_at
+		       COALESCE(o.delivery_notes, ''), o.created_at, o.updated_at
 		FROM orders o
 		JOIN users u ON o.user_id = u.id
 		WHERE o.id = $1 AND o.assigned_driver_id = $2
 	`, deliveryID, driverID).Scan(
 		&o.ID, &o.OrderNumber, &o.UserID, &customerName, &customerPhone, &customerAddress,
 		&o.VendorID, &o.Status, &o.TotalAmount, &o.DeliveryFee, &o.DeliveryAddress,
-		&deliveryOTP, &o.DeliveryNotes, &o.CreatedAt, &o.UpdatedAt,
+		&o.DeliveryNotes, &o.CreatedAt, &o.UpdatedAt,
 	)
 
 	if err == sql.ErrNoRows {
@@ -211,9 +212,6 @@ func (s *DriverService) GetDelivery(driverID int, deliveryID int) (*Order, error
 	}
 	if customerPhone.Valid {
 		o.User.Phone = customerPhone.String
-	}
-	if deliveryOTP.Valid {
-		o.DeliveryOTP = deliveryOTP.String
 	}
 
 	return &o, nil

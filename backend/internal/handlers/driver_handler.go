@@ -229,20 +229,20 @@ func (h *DriverHandler) UpdateLocation(w http.ResponseWriter, r *http.Request) {
 	driverID := GetUserID(r)
 
 	var req struct {
-		Latitude  float64 `json:"latitude"`
-		Longitude float64 `json:"longitude"`
+		Latitude  *float64 `json:"latitude"`
+		Longitude *float64 `json:"longitude"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		respondError(w, http.StatusBadRequest, "Invalid request body")
 		return
 	}
 
-	if req.Latitude == 0 || req.Longitude == 0 {
+	if req.Latitude == nil || req.Longitude == nil {
 		respondError(w, http.StatusBadRequest, "Latitude and longitude are required")
 		return
 	}
 
-	err := h.driverService.UpdateLocation(driverID, req.Latitude, req.Longitude)
+	err := h.driverService.UpdateLocation(driverID, *req.Latitude, *req.Longitude)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -273,7 +273,7 @@ func respondDeliveryError(w http.ResponseWriter, r *http.Request, err error) {
 		respondError(w, http.StatusNotFound, "Order not found")
 	case errors.Is(err, core.ErrUnauthorized):
 		respondError(w, http.StatusForbidden, "Order is not assigned to you")
-	case errors.Is(err, core.ErrOrderNotDeliverable):
+	case errors.Is(err, core.ErrOrderNotDeliverable), errors.Is(err, core.ErrOrderNotPaid):
 		respondError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, core.ErrInvalidOTP):
 		respondError(w, http.StatusBadRequest, err.Error())

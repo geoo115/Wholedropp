@@ -15,7 +15,7 @@ import (
 type cardPayments interface {
 	ConfirmCardPayment(ctx context.Context, orderID int, paymentIntent string) error
 	MarkCardPaymentAttemptFailed(ctx context.Context, orderID int) error
-	ExpireCardCheckout(ctx context.Context, orderID int) error
+	ExpireCardCheckout(ctx context.Context, orderID int, sessionID string) error
 }
 
 // stripeEventLog records which webhook events were already applied.
@@ -79,7 +79,7 @@ func (h *StripeWebhook) apply(ctx context.Context, ev *payments.WebhookEvent) er
 		// One declined attempt; the buyer can retry on the same page.
 		return h.orders.MarkCardPaymentAttemptFailed(ctx, ev.OrderID)
 	case "checkout.session.expired":
-		return h.orders.ExpireCardCheckout(ctx, ev.OrderID)
+		return h.orders.ExpireCardCheckout(ctx, ev.OrderID, ev.SessionID)
 	}
 	return nil
 }
