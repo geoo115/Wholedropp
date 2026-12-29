@@ -5,6 +5,11 @@
 // database cloned from a migrated template, so tests are isolated and
 // can run in parallel without paying the schema cost again.
 //
+// With TEST_DATABASE_URL set, a server that runs already is used in place of the
+// container; it needs psql, and a role that may create databases. The databases
+// of the tests are dropped, the template of each test binary (app_template_*)
+// stays. It is not DATABASE_URL, which names the application's own database.
+//
 // Tests using it are skipped under `go test -short`.
 package pgtest
 
@@ -71,7 +76,13 @@ func New(t *testing.T) *sql.DB {
 		t.Fatalf("pgtest: open test db: %v", err)
 	}
 	db.SetMaxOpenConns(25)
-	t.Cleanup(func() { db.Close() })
+	t.Cleanup(func() {
+		db.Close()
+		if admin, err := sql.Open("pgx", adminDSN); err == nil {
+			defer admin.Close()
+			_, _ = admin.Exec("DROP DATABASE IF EXISTS " + name + " WITH (FORCE)")
+		}
+	})
 	return db
 }
 
@@ -90,7 +101,7 @@ func start() {
 		return
 	}
 
-	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
+	if dsn := os.Getenv("TEST_DATABASE_URL"); dsn != "" {
 		initErr = startOn(ctx, root, schema, dsn)
 		return
 	}
@@ -132,7 +143,7 @@ func start() {
 func startOn(ctx context.Context, root, schema, dsn string) error {
 	u, err := url.Parse(dsn)
 	if err != nil {
-		return fmt.Errorf("DATABASE_URL: %w", err)
+		return fmt.Errorf("TEST_DATABASE_URL: %w", err)
 	}
 	templateDB = "app_template_" + strings.ToLower(rand.Text()[:10])
 	adminDSN = dsn
