@@ -3,6 +3,7 @@ package payments
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -42,6 +43,15 @@ func NewStripeService(cfg *config.StripeConfig, log *logger.Logger) *StripeServi
 			// Trip if >5 consecutive failures or failure rate > 50% (min 5 reqs)
 			return counts.ConsecutiveFailures > 5 || (counts.Requests >= 5 && float64(counts.TotalFailures)/float64(counts.Requests) > 0.5)
 		},
+	}
+
+	// A request that Stripe refuses for what is in it says nothing about
+	// Stripe's health, so it must not stop the payments of everybody else.
+	st.IsSuccessful = func(err error) bool {
+		var refused *stripe.Error
+		return err == nil || errors.As(err, &refused) &&
+			refused.HTTPStatusCode >= 400 && refused.HTTPStatusCode < 500 &&
+			refused.HTTPStatusCode != http.StatusTooManyRequests
 	}
 
 	return &StripeService{
