@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+
+	"github.com/buyinggroup/platform/internal/logger"
 )
 
 // PlatformSettings represents platform-wide configuration
@@ -78,6 +80,16 @@ func (s *SettingsService) GetSettings() (*PlatformSettings, error) {
 	}
 
 	return &settings, nil
+}
+
+// defaultCommissionRate is the percentage a new vendor pays.
+func (s *SettingsService) defaultCommissionRate() float64 {
+	settings, err := s.GetSettings()
+	if err != nil {
+		logger.Get().Warn("platform settings not read, using the default commission", "error", err)
+		settings = s.getDefaultSettings()
+	}
+	return settings.DefaultCommissionRate
 }
 
 // UpdateSettings updates platform settings

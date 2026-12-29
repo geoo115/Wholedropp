@@ -245,12 +245,13 @@ func (s *AuthService) RegisterWithEmail(ctx context.Context, req RegisterRequest
 
 	// Auto-create vendor profile if seller
 	if role == "vendor" {
+		commission := NewSettingsService(s.db).defaultCommissionRate()
 		var vendorID int
 		err = s.db.QueryRowContext(ctx, `
 			INSERT INTO vendors (user_id, name, contact_name, contact_email, contact_phone, address, status, commission_rate, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, 'pending', 0.10, NOW(), NOW())
+			VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, NOW(), NOW())
 			RETURNING id
-		`, user.ID, user.BusinessName, user.OwnerName, user.Email, user.Phone, user.DeliveryAddress).Scan(&vendorID)
+		`, user.ID, user.BusinessName, user.OwnerName, user.Email, user.Phone, user.DeliveryAddress, commission).Scan(&vendorID)
 
 		if err != nil {
 			logger.Get().Error("signup: vendor profile not created", "user_id", user.ID, "error", err)
@@ -282,19 +283,23 @@ func (s *AuthService) LoginWithEmail(ctx context.Context, req LoginRequest) (*To
 		return nil, nil, ErrPasswordRequired
 	}
 
-	// Get user by email
+	// Get user by email. Registration stores it in lower case, so the way it
+	// was typed there must work here too; an account that an admin created
+	// keeps its own spelling.
+	req.Email = strings.TrimSpace(req.Email)
 	var user User
 	var hashedPassword string
 	var deliveryAddress sql.NullString // Handle nullable delivery_address
 
 	err := s.db.QueryRowContext(ctx, `
 			SELECT id, email, password_hash, phone, business_name, role, verification_status,
-			       credit_limit, credit_used, is_admin, vendor_id, delivery_address, created_at
-			FROM users WHERE email = $1
+			       credit_limit, credit_used, is_admin, vendor_id, delivery_address, created_at, COALESCE(token_version, 0)
+			FROM users WHERE email = $1 OR email = LOWER($1)
+			ORDER BY (email = $1) DESC LIMIT 1
 		`, req.Email).Scan(
 		&user.ID, &user.Email, &hashedPassword, &user.Phone, &user.BusinessName, &user.Role,
 		&user.VerificationStatus, &user.CreditLimit, &user.CreditUsed,
-		&user.IsAdmin, &user.VendorID, &deliveryAddress, &user.CreatedAt)
+		&user.IsAdmin, &user.VendorID, &deliveryAddress, &user.CreatedAt, &user.TokenVersion)
 	if err == sql.ErrNoRows {
 		// Spend the same bcrypt time as a real check so response timing
 		// does not reveal which emails have accounts.
@@ -558,19 +563,25 @@ RETURNING code
 	// Get or create user
 	var user User
 	err = s.db.QueryRow(`
-SELECT id, phone, business_name, verification_status, credit_limit, credit_used, 
-       is_admin, vendor_id, created_at
+SELECT id, phone, COALESCE(business_name, ''), verification_status, credit_limit, credit_used, 
+       is_admin, vendor_id, created_at, COALESCE(token_version, 0)
 FROM users WHERE phone = $1
 `, phone).Scan(&user.ID, &user.Phone, &user.BusinessName, &user.VerificationStatus,
-		&user.CreditLimit, &user.CreditUsed, &user.IsAdmin, &user.VendorID, &user.CreatedAt)
+		&user.CreditLimit, &user.CreditUsed, &user.IsAdmin, &user.VendorID, &user.CreatedAt, &user.TokenVersion)
 
 	if err == sql.ErrNoRows {
-		// Create new user
+		// Create new user. The table wants an email and a password: the address
+		// is one that can never exist (RFC 2606), and an empty hash matches no
+		// password, so only the phone opens this account.
+		unique, err := randomJTI()
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to create user: %w", err)
+		}
 		err = s.db.QueryRow(`
-INSERT INTO users (phone, verification_status, credit_limit, credit_used, is_admin, created_at, updated_at)
-VALUES ($1, 'pending', 0, 0, false, NOW(), NOW())
+INSERT INTO users (phone, email, password_hash, role, business_name, verification_status, credit_limit, credit_used, is_admin, created_at, updated_at)
+VALUES ($1, $2, '', 'shop_owner', '', 'pending', 0, 0, false, NOW(), NOW())
 RETURNING id, phone, verification_status, credit_limit, credit_used, is_admin, created_at
-`, phone).Scan(&user.ID, &user.Phone, &user.VerificationStatus, &user.CreditLimit,
+`, phone, "phone-"+unique+"@no-email.invalid").Scan(&user.ID, &user.Phone, &user.VerificationStatus, &user.CreditLimit,
 			&user.CreditUsed, &user.IsAdmin, &user.CreatedAt)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to create user: %w", err)
