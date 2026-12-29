@@ -570,8 +570,8 @@ func (s *RefundService) transitionRefund(ctx context.Context, refundID, vendorID
 // checkStillRefundable refuses a processing refund that asks for more than the
 // other refunds of its order leave: a rejected one does not hold its units, and
 // older ones may name a product twice. No other refund of the order can be open
-// meanwhile (migration 043).
-func (s *RefundService) checkStillRefundable(ctx context.Context, refund *Refund) error {
+// meanwhile (migration 043). The refund then gets the status otherwise.
+func (s *RefundService) checkStillRefundable(ctx context.Context, refund *Refund, otherwise RefundStatus) error {
 	var tooMuch bool
 	err := s.db.QueryRowContext(ctx, `
 		SELECT EXISTS (
@@ -597,8 +597,11 @@ func (s *RefundService) checkStillRefundable(ctx context.Context, refund *Refund
 	if !tooMuch {
 		return nil
 	}
-	if _, err := s.transitionRefund(ctx, refund.ID, 0, []RefundStatus{RefundStatusProcessing}, RefundStatusRejected, "", nil); err != nil {
+	if _, err := s.transitionRefund(ctx, refund.ID, 0, []RefundStatus{RefundStatusProcessing}, otherwise, "", nil); err != nil {
 		return err
+	}
+	if otherwise == RefundStatusApproved {
+		return apperrors.ErrConflict.WithDetails("This refund asks for more than the order has left. Look in Stripe whether it was paid already, and give its Stripe refund ID if so")
 	}
 	return apperrors.ErrConflict.WithDetails("Other refunds of this order leave less than this one asks for; the buyer has to request a new one")
 }
@@ -609,8 +612,8 @@ func (s *RefundService) checkStillRefundable(ctx context.Context, refund *Refund
 // (never hold row locks across a network call) with an idempotency key,
 // then complete the refund; if Stripe is off or fails the refund goes to
 // 'approved' for ProcessRefund to retry.
-func (s *RefundService) settle(ctx context.Context, refund *Refund) (*Refund, error) {
-	if err := s.checkStillRefundable(ctx, refund); err != nil {
+func (s *RefundService) settle(ctx context.Context, refund *Refund, ifTooMuch RefundStatus) (*Refund, error) {
+	if err := s.checkStillRefundable(ctx, refund, ifTooMuch); err != nil {
 		return nil, err
 	}
 	var paymentMethod string
@@ -704,7 +707,7 @@ func (s *RefundService) ApproveRefund(ctx context.Context, vendorID, refundID in
 	if err != nil {
 		return nil, err
 	}
-	refund, err = s.settle(ctx, refund)
+	refund, err = s.settle(ctx, refund, RefundStatusRejected)
 	if err != nil {
 		return nil, err
 	}
@@ -733,7 +736,7 @@ func (s *RefundService) AdminResolveRefund(ctx context.Context, refundID int, st
 	case RefundStatusApproved:
 		refund, err = s.transitionRefund(ctx, refundID, 0, []RefundStatus{RefundStatusPending, RefundStatusRejected}, RefundStatusProcessing, notes, &processedBy)
 		if err == nil {
-			refund, err = s.settle(ctx, refund)
+			refund, err = s.settle(ctx, refund, RefundStatusRejected)
 		}
 	default:
 		return nil, apperrors.BadRequestf("Invalid status: %s", status)
@@ -761,7 +764,8 @@ func (s *RefundService) ProcessRefund(ctx context.Context, refundID int, stripeR
 	if stripeRefundID != "" {
 		_, err = s.complete(ctx, refund, stripeRefundID, nil)
 	} else {
-		_, err = s.settle(ctx, refund)
+		// An earlier try may have reached Stripe: it must not be called rejected.
+		_, err = s.settle(ctx, refund, RefundStatusApproved)
 	}
 	if err != nil {
 		return err

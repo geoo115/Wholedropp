@@ -208,7 +208,7 @@ func (s *AuthService) RegisterWithEmail(ctx context.Context, req RegisterRequest
 
 	// Check if email already exists
 	var exists bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE email = $1)`, req.Email).Scan(&exists)
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE LOWER(email) = $1)`, req.Email).Scan(&exists)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to check email: %w", err)
 	}
@@ -314,7 +314,7 @@ func (s *AuthService) LoginWithEmail(ctx context.Context, req LoginRequest) (*To
 			SELECT id, email, password_hash, COALESCE(phone, ''), COALESCE(business_name, ''), role, verification_status,
 			       credit_limit, credit_used, is_admin, vendor_id, delivery_address, created_at, COALESCE(token_version, 0)
 			FROM users WHERE LOWER(email) = LOWER($1)
-			ORDER BY (email = $1) DESC, id LIMIT 1
+			ORDER BY (email = $1) DESC, (email = LOWER($1)) DESC, id LIMIT 1
 		`, req.Email).Scan(
 		&user.ID, &user.Email, &hashedPassword, &user.Phone, &user.BusinessName, &user.Role,
 		&user.VerificationStatus, &user.CreditLimit, &user.CreditUsed,

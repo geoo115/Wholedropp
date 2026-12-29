@@ -57,6 +57,9 @@ func TestLogin_EmailStoredWithCapitals(t *testing.T) {
 			t.Errorf("%s: %v", typed, err)
 		}
 	}
+	if _, _, err := svc.RegisterWithEmail(ctx, RegisterRequest{Email: "bob@example.test", Password: testPassword, BusinessName: "Shop"}); !errors.Is(err, ErrUserExists) {
+		t.Errorf("a second account for the same address: %v", err)
+	}
 }
 
 // A seller that an admin created has no phone, and logs in all the same.
@@ -537,6 +540,17 @@ func TestRefund_ApprovingARejectedOneCannotExceedOrder(t *testing.T) {
 	vendor := scalar[int](t, f.svc.db, `SELECT vendor_id FROM refunds WHERE id = $1`, twice.ID)
 	if r, err := f.svc.ApproveRefund(ctx, vendor, twice.ID, ""); err == nil {
 		t.Errorf("4 units of 2 refunded by the shop: %+v", r)
+	}
+
+	// The same, but waiting for a retry: Stripe may have paid it, so it stays open.
+	if _, err := f.svc.db.Exec(`UPDATE refunds SET status = 'approved' WHERE id = $1`, twice.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.svc.ProcessRefund(ctx, twice.ID, ""); err == nil {
+		t.Error("4 units of 2 refunded by a retry")
+	}
+	if st := scalar[string](t, f.svc.db, `SELECT status FROM refunds WHERE id = $1`, twice.ID); st != "approved" {
+		t.Errorf("a retry that asks for too much is %s, want approved", st)
 	}
 
 	// With room for it, it is approved as before.
