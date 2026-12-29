@@ -307,9 +307,10 @@ func (s *ProductService) CreateProducts(products []Product) error {
 
 	stmt, err := tx.Prepare(`
 		INSERT INTO products (vendor_id, name, sku, description, unit_price, unit_type, 
-			stock_qty, min_order_qty, category, image_url, is_available, barcode, 
+			stock_qty, min_order_qty, category_id, image_url, is_available, barcode, 
 			vat_rate, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW(), NOW())
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
+			(SELECT id FROM categories WHERE name = $9 LIMIT 1), $10, $11, $12, $13, NOW(), NOW())
 	`)
 	if err != nil {
 		return err

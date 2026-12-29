@@ -5,17 +5,19 @@ import (
 	"database/sql"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
-
-	"github.com/lib/pq"
 
 	"github.com/buyinggroup/platform/internal/api/ws"
 	"github.com/buyinggroup/platform/internal/core"
 	apperrors "github.com/buyinggroup/platform/internal/errors"
 	"github.com/buyinggroup/platform/internal/logger"
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type VendorHandler struct {
@@ -372,6 +374,63 @@ func (h *VendorHandler) GetProduct(w http.ResponseWriter, r *http.Request) {
 
 	respondJSON(w, http.StatusOK, p)
 }
+
+// isDuplicate reports whether a write broke a unique constraint.
+func isDuplicate(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505"
+}
+
+// productsFromCSV reads the rows below the header:
+// Name, SKU, Description, Price, Stock, Category, Barcode, VAT.
+// Rows with fewer than six fields are skipped. A price or a stock that is no
+// number is an error, or the product would be on sale for nothing.
+func productsFromCSV(records [][]string, vendorID int) ([]core.Product, error) {
+	var products []core.Product
+	for i, record := range records {
+		if i == 0 || len(record) < 6 {
+			continue
+		}
+		price, err := strconv.ParseFloat(strings.TrimSpace(record[3]), 64)
+		if err != nil || !(price > 0 && price < 1e8) {
+			return nil, fmt.Errorf("row %d: %q is not a valid price", i+1, record[3])
+		}
+		stock := 0
+		if text := strings.TrimSpace(record[4]); text != "" {
+			if stock, err = strconv.Atoi(text); err != nil || stock < 0 {
+				return nil, fmt.Errorf("row %d: %q is not a valid stock", i+1, record[4])
+			}
+		}
+
+		var barcode string
+		if len(record) > 6 {
+			barcode = record[6]
+		}
+		vat := 20.0
+		if len(record) > 7 {
+			if parsed, err := strconv.ParseFloat(record[7], 64); err == nil {
+				vat = parsed
+			}
+		}
+
+		products = append(products, core.Product{
+			VendorID:    vendorID,
+			Name:        record[0],
+			SKU:         record[1],
+			Description: record[2],
+			UnitPrice:   price,
+			UnitType:    "item",
+			StockQty:    stock,
+			Category:    record[5],
+			IsAvailable: true,
+			Barcode:     barcode,
+			VATRate:     vat,
+		})
+	}
+	return products, nil
+}
+
+// ImportProducts creates products from an uploaded CSV file
 func (h *VendorHandler) ImportProducts(w http.ResponseWriter, r *http.Request) {
 	vendorID := GetVendorID(r)
 
@@ -400,47 +459,10 @@ func (h *VendorHandler) ImportProducts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var products []core.Product
-	for i, record := range records {
-		if i == 0 {
-			continue // Skip header
-		}
-
-		// Basic validation & default mapping
-		// Row format: Name, SKU, Description, Price, Stock, Category, Barcode, VAT
-		if len(record) < 6 {
-			continue
-		}
-
-		price, _ := strconv.ParseFloat(record[3], 64)
-		stock, _ := strconv.Atoi(record[4])
-
-		// Optional fields
-		var barcode string
-		if len(record) > 6 {
-			barcode = record[6]
-		}
-		var vat float64 = 20.0
-		if len(record) > 7 {
-			parsedVat, err := strconv.ParseFloat(record[7], 64)
-			if err == nil {
-				vat = parsedVat
-			}
-		}
-
-		products = append(products, core.Product{
-			VendorID:    vendorID,
-			Name:        record[0],
-			SKU:         record[1],
-			Description: record[2],
-			UnitPrice:   price,
-			UnitType:    "item",
-			StockQty:    stock,
-			Category:    record[5],
-			IsAvailable: true,
-			Barcode:     barcode,
-			VATRate:     vat,
-		})
+	products, err := productsFromCSV(records, vendorID)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 
 	if len(products) == 0 {
@@ -449,6 +471,11 @@ func (h *VendorHandler) ImportProducts(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.productService.CreateProducts(products); err != nil {
+		if isDuplicate(err) {
+			respondError(w, http.StatusBadRequest, "A SKU in the file already exists; nothing was imported")
+			return
+		}
+		logger.FromContext(r.Context()).Error("product import failed", "error", err)
 		respondError(w, http.StatusInternalServerError, "Failed to create products")
 		return
 	}
@@ -522,11 +549,9 @@ func (h *VendorHandler) CreateProduct(w http.ResponseWriter, r *http.Request) {
 	`, vendorID, req.SKU, req.Name, req.Description, unitType, unitsPerCase, benchmark, unitPrice, wholesale, minOrder, stockQty, req.CategoryName, req.ImageURL, isAvailable).Scan(&id)
 	if err != nil {
 		// Handle unique constraint on SKU gracefully
-		if pgErr, ok := err.(*pq.Error); ok {
-			if pgErr.Code == "23505" {
-				respondError(w, http.StatusBadRequest, "SKU already exists")
-				return
-			}
+		if isDuplicate(err) {
+			respondError(w, http.StatusBadRequest, "SKU already exists")
+			return
 		}
 
 		logger.FromContext(r.Context()).Error("create product failed", "error", err)
@@ -703,7 +728,7 @@ func (h *VendorHandler) ListPayouts(w http.ResponseWriter, r *http.Request) {
 	vendorID := GetVendorID(r)
 
 	rows, err := h.db.Query(`
-SELECT id, vendor_id, amount, status, payment_method, payment_reference, created_at, paid_at
+SELECT id, vendor_id, amount, COALESCE(status, 'pending'), COALESCE(payment_method, ''), COALESCE(payment_reference, ''), created_at, paid_at
 FROM vendor_payouts WHERE vendor_id = $1
 ORDER BY created_at DESC
 `, vendorID)
@@ -716,7 +741,11 @@ ORDER BY created_at DESC
 	var payouts []core.VendorPayout
 	for rows.Next() {
 		var p core.VendorPayout
-		rows.Scan(&p.ID, &p.VendorID, &p.Amount, &p.Status, &p.PaymentMethod, &p.PaymentReference, &p.CreatedAt, &p.PaidAt)
+		if err := rows.Scan(&p.ID, &p.VendorID, &p.Amount, &p.Status, &p.PaymentMethod, &p.PaymentReference, &p.CreatedAt, &p.PaidAt); err != nil {
+			logger.FromContext(r.Context()).Error("reading a payout failed", "error", err)
+			respondError(w, http.StatusInternalServerError, "Failed to load data")
+			return
+		}
 		payouts = append(payouts, p)
 	}
 	if err := rows.Err(); err != nil {
@@ -1045,11 +1074,9 @@ func (h *VendorHandler) AdminCreateProduct(w http.ResponseWriter, r *http.Reques
 	`, req.VendorID, req.SKU, req.Name, req.Description, unitType, unitsPerCase, benchmark, unitPrice, wholesale, minOrder, stockQty, req.CategoryName, req.ImageURL, isAvailable).Scan(&id)
 
 	if err != nil {
-		if pgErr, ok := err.(*pq.Error); ok {
-			if pgErr.Code == "23505" {
-				respondError(w, http.StatusBadRequest, "SKU already exists")
-				return
-			}
+		if isDuplicate(err) {
+			respondError(w, http.StatusBadRequest, "SKU already exists")
+			return
 		}
 		logger.FromContext(r.Context()).Error("admin create product failed", "error", err)
 		respondError(w, http.StatusInternalServerError, "Failed to create product")
@@ -1108,43 +1135,10 @@ func (h *VendorHandler) AdminImportProducts(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	var products []core.Product
-	for i, record := range records {
-		if i == 0 {
-			continue // Skip header
-		}
-		if len(record) < 6 {
-			continue
-		}
-
-		price, _ := strconv.ParseFloat(record[3], 64)
-		stock, _ := strconv.Atoi(record[4])
-
-		var barcode string
-		if len(record) > 6 {
-			barcode = record[6]
-		}
-		var vat float64 = 20.0
-		if len(record) > 7 {
-			parsedVat, err := strconv.ParseFloat(record[7], 64)
-			if err == nil {
-				vat = parsedVat
-			}
-		}
-
-		products = append(products, core.Product{
-			VendorID:    vendorID,
-			Name:        record[0],
-			SKU:         record[1],
-			Description: record[2],
-			UnitPrice:   price,
-			UnitType:    "item",
-			StockQty:    stock,
-			Category:    record[5],
-			IsAvailable: true,
-			Barcode:     barcode,
-			VATRate:     vat,
-		})
+	products, err := productsFromCSV(records, vendorID)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 
 	if len(products) == 0 {
@@ -1153,6 +1147,11 @@ func (h *VendorHandler) AdminImportProducts(w http.ResponseWriter, r *http.Reque
 	}
 
 	if err := h.productService.CreateProducts(products); err != nil {
+		if isDuplicate(err) {
+			respondError(w, http.StatusBadRequest, "A SKU in the file already exists; nothing was imported")
+			return
+		}
+		logger.FromContext(r.Context()).Error("product import failed", "error", err)
 		respondError(w, http.StatusInternalServerError, "Failed to create products")
 		return
 	}
@@ -1185,7 +1184,7 @@ func (h *VendorHandler) CreateVariant(w http.ResponseWriter, r *http.Request) {
 	variant, err := h.productService.CreateVariant(req)
 	if err != nil {
 		// Handle unique constraint on SKU
-		if pgErr, ok := err.(*pq.Error); ok && pgErr.Code == "23505" {
+		if isDuplicate(err) {
 			respondError(w, http.StatusBadRequest, "Variant SKU already exists")
 			return
 		}
