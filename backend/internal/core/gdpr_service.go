@@ -41,18 +41,32 @@ func (s *GDPRService) RequestDeletion(userID int) (*GDPRRequest, error) {
 		return nil, fmt.Errorf("failed to create GDPR request: %w", err)
 	}
 
-	// Anonymize user data
+	// Delete OTP codes first: they are found by the phone that goes next.
+	// An error must not be ignored here: Postgres aborts the transaction on
+	// a failed statement, so every later statement would fail too.
+	if _, err := tx.Exec(`
+		DELETE FROM otp_codes WHERE phone IN (
+			SELECT phone FROM users WHERE id = $1 AND phone IS NOT NULL
+		)
+	`, userID); err != nil {
+		return nil, fmt.Errorf("failed to delete OTP codes: %w", err)
+	}
+
+	// Anonymize user data. Texts become empty and not NULL, because lists of
+	// users read them as strings. An empty hash matches no password, and the
+	// new token version ends every session.
 	_, err = tx.Exec(`
 		UPDATE users SET
 			business_name = CONCAT('DELETED USER #', id),
-			owner_name = NULL,
+			owner_name = '',
 			email = CONCAT('deleted_', id, '@anonymized.local'),
-			phone = NULL,
+			phone = '',
 			address = NULL,
-			delivery_address = NULL,
-			password_hash = NULL,
+			delivery_address = '',
+			password_hash = '',
+			token_version = COALESCE(token_version, 0) + 1,
 			stripe_customer_id = NULL,
-			default_payment_method_id = NULL,
+			tax_id = NULL,
 			company_number = NULL,
 			vat_number = NULL,
 			latitude = NULL,
@@ -74,31 +88,11 @@ func (s *GDPRService) RequestDeletion(userID int) (*GDPRRequest, error) {
 		return nil, fmt.Errorf("failed to delete integration tokens: %w", err)
 	}
 
-	// Delete active sessions
-	_, err = tx.Exec(`
-		DELETE FROM user_sessions WHERE user_id = $1
-	`, userID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to delete user sessions: %w", err)
-	}
-
-	// Delete OTP codes (looked up by phone before the user row is anonymised).
-	// An error must not be ignored here: Postgres aborts the transaction on
-	// a failed statement, so every later statement would fail too.
-	if _, err := tx.Exec(`
-		DELETE FROM otp_codes WHERE phone IN (
-			SELECT phone FROM users WHERE id = $1 AND phone IS NOT NULL
-		)
-	`, userID); err != nil {
-		return nil, fmt.Errorf("failed to delete OTP codes: %w", err)
-	}
-
-	// Delete password reset tokens
-	_, err = tx.Exec(`
-		DELETE FROM password_reset_tokens WHERE user_id = $1
-	`, userID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to delete password reset tokens: %w", err)
+	// Delete sessions, saved addresses and the devices that get notifications
+	for _, table := range []string{"refresh_tokens", "user_addresses", "push_subscriptions"} {
+		if _, err := tx.Exec(`DELETE FROM `+table+` WHERE user_id = $1`, userID); err != nil {
+			return nil, fmt.Errorf("failed to delete from %s: %w", table, err)
+		}
 	}
 
 	// Update the GDPR request status to completed
@@ -145,8 +139,8 @@ func (s *GDPRService) ExportUserData(userID int) (map[string]interface{}, error)
 	// Get user profile
 	var user User
 	err := s.db.QueryRow(`
-		SELECT id, email, phone, business_name, owner_name, address, 
-		       company_number, vat_number, created_at
+		SELECT id, email, COALESCE(phone, ''), COALESCE(business_name, ''), COALESCE(owner_name, ''),
+		       COALESCE(address, ''), COALESCE(company_number, ''), COALESCE(vat_number, ''), created_at
 		FROM users WHERE id = $1
 	`, userID).Scan(
 		&user.ID, &user.Email, &user.Phone, &user.BusinessName,
