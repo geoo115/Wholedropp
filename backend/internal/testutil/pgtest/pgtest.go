@@ -11,9 +11,12 @@ package pgtest
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -31,7 +34,7 @@ import (
 	"github.com/testcontainers/testcontainers-go/wait"
 )
 
-const templateDB = "app_template"
+var templateDB = "app_template"
 
 var (
 	once     sync.Once
@@ -53,7 +56,7 @@ func New(t *testing.T) *sql.DB {
 		t.Fatalf("pgtest: %v", initErr)
 	}
 
-	name := fmt.Sprintf("t_%d_%d", os.Getpid(), dbSeq.Add(1))
+	name := fmt.Sprintf("t_%s_%d_%d", strings.TrimPrefix(templateDB, "app_template"), os.Getpid(), dbSeq.Add(1))
 	admin, err := sql.Open("pgx", adminDSN)
 	if err != nil {
 		t.Fatalf("pgtest: open admin: %v", err)
@@ -87,6 +90,11 @@ func start() {
 		return
 	}
 
+	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
+		initErr = startOn(ctx, root, schema, dsn)
+		return
+	}
+
 	ctr, err := postgres.Run(ctx, "postgres:15-alpine",
 		postgres.WithDatabase(templateDB),
 		postgres.WithUsername("postgres"),
@@ -116,19 +124,48 @@ func start() {
 	baseDSN = fmt.Sprintf("postgres://postgres:postgres@%s:%s/%%s?sslmode=disable", host, port.Port())
 	adminDSN = fmt.Sprintf(baseDSN, "postgres")
 
+	initErr = migrateTemplate(root)
+}
+
+// startOn makes the template on a server that is running already. Its name is
+// random, because test binaries run beside each other on one server.
+func startOn(ctx context.Context, root, schema, dsn string) error {
+	u, err := url.Parse(dsn)
+	if err != nil {
+		return fmt.Errorf("DATABASE_URL: %w", err)
+	}
+	templateDB = "app_template_" + strings.ToLower(rand.Text()[:10])
+	adminDSN = dsn
+	u.Path = "/DBNAME"
+	baseDSN = strings.Replace(strings.ReplaceAll(u.String(), "%", "%%"), "/DBNAME", "/%s", 1)
+	admin, err := sql.Open("pgx", adminDSN)
+	if err != nil {
+		return err
+	}
+	defer admin.Close()
+	if _, err := admin.ExecContext(ctx, "CREATE DATABASE "+templateDB); err != nil {
+		return fmt.Errorf("create template: %w", err)
+	}
+	out, err := exec.CommandContext(ctx, "psql", "-q", "-v", "ON_ERROR_STOP=1", "-f", schema, fmt.Sprintf(baseDSN, templateDB)).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("load schema: %w: %s", err, out)
+	}
+	return migrateTemplate(root)
+}
+
+func migrateTemplate(root string) error {
 	m, err := migrate.New("file://"+filepath.Join(root, "database", "migrations"), fmt.Sprintf(baseDSN, templateDB))
 	if err != nil {
-		initErr = fmt.Errorf("init migrations: %w", err)
-		return
+		return fmt.Errorf("init migrations: %w", err)
 	}
 	if err := m.Up(); err != nil && err != migrate.ErrNoChange {
-		initErr = fmt.Errorf("apply migrations: %w", err)
-		return
+		return fmt.Errorf("apply migrations: %w", err)
 	}
 	// Release the template's connections so it can be cloned.
 	if srcErr, dbErr := m.Close(); srcErr != nil || dbErr != nil {
-		initErr = fmt.Errorf("close migrator: %v %v", srcErr, dbErr)
+		return fmt.Errorf("close migrator: %v %v", srcErr, dbErr)
 	}
+	return nil
 }
 
 // backendRoot locates the backend module directory from this file's path.
