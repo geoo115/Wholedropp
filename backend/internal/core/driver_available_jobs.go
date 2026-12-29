@@ -59,7 +59,7 @@ func (s *DriverService) GetAvailableJobs(driverID int, radiusKm float64, limit i
 	if err != nil && err != sql.ErrNoRows {
 		return nil, err
 	}
-	hasLocation = err == nil && driverLat != 0 && driverLng != 0
+	hasLocation = err == nil
 
 	// Query for available jobs
 	// Jobs are "available" if: status='out_for_delivery', assigned_driver_id IS NULL, created recently
@@ -133,7 +133,7 @@ func (s *DriverService) GetAvailableJobs(driverID int, radiusKm float64, limit i
 		}
 
 		// Calculate distance from driver to pickup location (only if driver has location)
-		if hasLocation && job.PickupLat != 0 && job.PickupLng != 0 {
+		if hasLocation && (job.PickupLat != 0 || job.PickupLng != 0) { // both 0: the shop has none
 			job.DistanceKm = haversineDistance(driverLat, driverLng, job.PickupLat, job.PickupLng)
 
 			// Filter by radius

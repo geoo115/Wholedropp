@@ -112,6 +112,9 @@ func (s *CartService) AddItem(ctx context.Context, userID int, productID int, va
 	}
 
 	// Validate quantity
+	if quantity <= 0 {
+		return nil, ErrInvalidQuantity
+	}
 	if quantity < product.MinOrderQty {
 		return nil, fmt.Errorf("%w: minimum order quantity for %s is %d", ErrInvalidQuantity, product.Name, product.MinOrderQty)
 	}
@@ -125,12 +128,9 @@ func (s *CartService) AddItem(ctx context.Context, userID int, productID int, va
 	// Volume tiers apply to base products only; a variant uses its own price.
 
 	if variantID == nil {
-		tiers, _ := s.getTiers(ctx, productID)
-		for _, t := range tiers {
-			if quantity >= t.MinQty {
-				finalPrice = t.Price
-				break
-			}
+		finalPrice, err = s.tierPrice(ctx, productID, quantity, finalPrice)
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -210,59 +210,6 @@ func (s *CartService) ClearCart(ctx context.Context, userID int) error {
 
 	_, err = s.db.ExecContext(ctx, `DELETE FROM cart_items WHERE cart_id = $1`, cart.ID)
 	return err
-}
-
-// ClearVendorItems removes all items from a specific vendor in the cart
-func (s *CartService) ClearVendorItems(ctx context.Context, userID int, vendorID int) error {
-	cart, err := s.GetOrCreateCart(ctx, userID)
-	if err != nil {
-		return err
-	}
-
-	_, err = s.db.ExecContext(ctx, `
-		DELETE FROM cart_items 
-		WHERE cart_id = $1 AND vendor_id = $2
-	`, cart.ID, vendorID)
-	return err
-}
-
-// vendorItems returns what the buyer has in the cart from one vendor.
-func (s *CartService) vendorItems(ctx context.Context, userID, vendorID int) ([]CartItem, error) {
-	cart, err := s.GetOrCreateCart(ctx, userID)
-	if err != nil {
-		return nil, err
-	}
-	for _, vc := range cart.VendorCarts {
-		if vc.VendorID == vendorID {
-			return vc.Items, nil
-		}
-	}
-	return nil, nil
-}
-
-// restoreVendorItems makes items all that the cart holds from one vendor.
-func (s *CartService) restoreVendorItems(ctx context.Context, userID, vendorID int, items []CartItem) error {
-	cart, err := s.GetOrCreateCart(ctx, userID)
-	if err != nil {
-		return err
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM cart_items WHERE cart_id = $1 AND vendor_id = $2`, cart.ID, vendorID); err != nil {
-		return err
-	}
-	for _, it := range items {
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO cart_items (cart_id, product_id, variant_id, vendor_id, quantity, unit_price, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
-		`, cart.ID, it.ProductID, it.VariantID, vendorID, it.Quantity, it.UnitPrice, it.CreatedAt); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
 }
 
 // ValidateCheckout validates that a vendor sub-cart meets requirements
@@ -420,6 +367,21 @@ func (s *CartService) calculateTotal(items []CartItem) float64 {
 		total += item.UnitPrice * float64(item.Quantity)
 	}
 	return total
+}
+
+// tierPrice returns the unit price of quantity units: that of the highest
+// volume tier they reach, or else base.
+func (s *CartService) tierPrice(ctx context.Context, productID, quantity int, base float64) (float64, error) {
+	tiers, err := s.getTiers(ctx, productID)
+	if err != nil {
+		return 0, err
+	}
+	for _, t := range tiers {
+		if quantity >= t.MinQty {
+			return t.Price, nil
+		}
+	}
+	return base, nil
 }
 
 // getTiers fetches pricing tiers with caching

@@ -39,6 +39,12 @@ func isValidEmail(email string) bool {
 	return emailRegex.MatchString(email)
 }
 
+// normalizePhone drops the spaces and dashes that the validator allows, so that
+// one number is one text however it was typed.
+func normalizePhone(phone string) string {
+	return strings.NewReplacer(" ", "", "-", "").Replace(phone)
+}
+
 // validatePasswordStrength enforces strong password policy
 func validatePasswordStrength(password string) error {
 	if len(password) < 8 {

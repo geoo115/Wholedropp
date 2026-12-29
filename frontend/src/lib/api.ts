@@ -1482,14 +1482,30 @@ class ApiClient {
     },
 
     // Preferences
-    getPreferences: async () => {
-      return this.request<UserPreferences>('/api/v1/user/preferences');
+    // The backend has its own names for these fields and for two of the values.
+    getPreferences: async (): Promise<ApiResponse<UserPreferences>> => {
+      const res = await this.request<any>('/api/v1/user/preferences');
+      if (!res.success || !res.data) return { success: false, error: res.error, message: res.message };
+      const p = res.data;
+      return {
+        success: true,
+        data: {
+          delivery_method: p.default_delivery_method === 'collection' ? 'pickup' : p.default_delivery_method,
+          payment_method: p.default_payment_method === 'credit' ? 'credit_line' : p.default_payment_method,
+          default_address_id: p.default_delivery_address_id ?? 0,
+        },
+      };
     },
 
     updatePreferences: async (data: UserPreferences) => {
-      return this.request<UserPreferences>('/api/v1/user/preferences', {
+      return this.request<any>('/api/v1/user/preferences', {
         method: 'PUT',
-        body: JSON.stringify(data)
+        body: JSON.stringify({
+          default_delivery_method: data.delivery_method === 'pickup' ? 'collection' : data.delivery_method,
+          default_payment_method: data.payment_method === 'credit_line' ? 'credit' : data.payment_method,
+          default_delivery_address_id: data.default_address_id || null,
+          save_preferences: true,
+        })
       });
     },
   };

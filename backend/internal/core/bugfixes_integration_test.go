@@ -49,11 +49,48 @@ func TestLogin_EmailStoredWithCapitals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`UPDATE users SET email = 'Bob@Example.test' WHERE id = $1`, user.ID); err != nil {
+	if _, err := db.Exec(`UPDATE users SET email = 'Bob@Example.test', phone = NULL WHERE id = $1`, user.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := svc.LoginWithEmail(ctx, LoginRequest{Email: "Bob@Example.test", Password: testPassword}); err != nil {
 		t.Error(err)
+	}
+}
+
+// A seller that an admin created has no phone, and logs in all the same.
+func TestLogin_VendorCreatedByAdmin(t *testing.T) {
+	db := pgtest.New(t)
+	if _, err := NewAdminService(db).CreateVendor(CreateVendorRequest{Name: "Shop", ContactName: "Sam", ContactEmail: "Sam@Shop.test", Password: testPassword, CommissionRate: 5}); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewAuthService(db, testJWTSecret)
+	tokens, _, err := svc.LoginWithEmail(context.Background(), LoginRequest{Email: "sam@shop.test", Password: testPassword})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ValidateToken(tokens.AccessToken); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestVerifyOTP_OneAccountHoweverThePhoneIsTyped(t *testing.T) {
+	db := pgtest.New(t)
+	svc := NewAuthService(db, testJWTSecret)
+	_, user, err := svc.RegisterWithEmail(context.Background(), RegisterRequest{Email: "p@example.test", Password: testPassword, BusinessName: "Shop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Stored before phones were normalised.
+	if _, err := db.Exec(`UPDATE users SET phone = '+44 7700-900 777' WHERE id = $1`, user.ID); err != nil {
+		t.Fatal(err)
+	}
+	code, err := svc.RequestOTP("+447700 900777")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, got, err := svc.VerifyOTP("+44 7700900777", code)
+	if err != nil || got.ID != user.ID {
+		t.Errorf("account %+v, %v; want %d", got, err, user.ID)
 	}
 }
 
@@ -113,7 +150,7 @@ func TestGDPR_DeletionAndExport(t *testing.T) {
 	ctx := context.Background()
 	auth, gdpr := NewAuthService(db, testJWTSecret), NewGDPRService(db)
 	tokens, user, err := auth.RegisterWithEmail(ctx, RegisterRequest{
-		Email: "eve@example.test", Password: testPassword, BusinessName: "Eve's", OwnerName: "Eve", Phone: "+447700900111", Address: "1 High St"})
+		Email: "eve@example.test", Password: testPassword, BusinessName: "Eve's", OwnerName: "Eve", Phone: "+447700900111", Address: "1 High St", Role: "seller"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,11 +164,19 @@ func TestGDPR_DeletionAndExport(t *testing.T) {
 		t.Errorf("export with empty fields: %v", err)
 	}
 
+	var dropped int
+	gdpr.SetSessionInvalidator(func(id int) { dropped = id })
 	if _, err := gdpr.RequestDeletion(user.ID); err != nil {
 		t.Fatalf("deletion: %v", err)
 	}
 	if n := scalar[int](t, db, `SELECT COUNT(*) FROM users WHERE concat_ws(' ', email, phone, business_name, owner_name, address, delivery_address) ~ 'eve@|900111|Eve|High St'`); n != 0 {
 		t.Error("personal data is still in users")
+	}
+	if n := scalar[int](t, db, `SELECT COUNT(*) FROM vendors WHERE user_id = $1 AND status = 'suspended' AND concat_ws('', contact_name, contact_email, contact_phone, address) = ''`, user.ID); n != 1 {
+		t.Error("the shop is still open or has the contact details")
+	}
+	if dropped != user.ID {
+		t.Error("the cached session was not dropped")
 	}
 	for _, table := range []string{"otp_codes", "user_addresses", "refresh_tokens"} {
 		if n := scalar[int](t, db, `SELECT COUNT(*) FROM `+table); n != 0 {
@@ -336,6 +381,13 @@ func TestQuickOrder(t *testing.T) {
 	refused("too many", SimpleItem{ProductID: scarce, Quantity: 5}, ErrInsufficientStock)
 	refused("over the credit limit", SimpleItem{ProductID: inCart, Quantity: 9}, ErrInsufficientCredit)
 
+	other := fxProduct(t, db, fxVendor(t, db, fxVendorOpts{}), 1, 10, 20)
+	refused("a product of another shop", SimpleItem{ProductID: other, Quantity: 1}, ErrProductNotFound)
+
+	if _, err := db.Exec(`INSERT INTO product_tiers (product_id, min_qty, unit_price) VALUES ($1, 2, 4)`, scarce); err != nil {
+		t.Fatal(err)
+	}
+	one.Quantity = 2
 	order, err := svc.CreateOrderFromItemList(ctx, buyer, vendorID, []SimpleItem{one})
 	if err != nil {
 		t.Fatal(err)
@@ -343,8 +395,78 @@ func TestQuickOrder(t *testing.T) {
 	if order.PaymentMethod != "credit_line" || order.DeliveryAddress != "1 High St, London, N1" {
 		t.Errorf("paid by %q, delivered to %q", order.PaymentMethod, order.DeliveryAddress)
 	}
+	if order.Subtotal != 8 {
+		t.Errorf("subtotal = %.2f, want 2 units at the volume price of 4.00", order.Subtotal)
+	}
 	if used := scalar[float64](t, db, `SELECT credit_used FROM users WHERE id = $1`, buyer); used != order.TotalAmount || used == 0 {
 		t.Errorf("credit_used = %.2f, order total %.2f", used, order.TotalAmount)
+	}
+
+	// By card and for pickup. Neither the order nor its payment touches what
+	// else is in the cart.
+	if _, err := db.Exec(`UPDATE user_preferences SET default_payment_method = 'card', default_delivery_method = 'collection' WHERE user_id = $1`, buyer); err != nil {
+		t.Fatal(err)
+	}
+	second := fxProduct(t, db, vendorID, 5, 5, 20)
+	byCard, err := svc.CreateOrderFromItemList(ctx, buyer, vendorID, []SimpleItem{{ProductID: second, Quantity: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if byCard.DeliveryMethod != "pickup" || byCard.PaymentMethod != "card" {
+		t.Errorf("delivery %q, payment %q", byCard.DeliveryMethod, byCard.PaymentMethod)
+	}
+	if err := svc.ConfirmCardPayment(ctx, byCard.ID, "pi_1"); err != nil {
+		t.Fatal(err)
+	}
+	if n := scalar[int](t, db, `SELECT COALESCE(SUM(quantity), 0) FROM cart_items WHERE product_id = $1`, inCart); n != 3 {
+		t.Errorf("%d units of the cart left after the orders, want 3", n)
+	}
+	if _, err := db.Exec(`UPDATE vendors SET allow_pickup = false WHERE id = $1`, vendorID); err != nil {
+		t.Fatal(err)
+	}
+	refused("pickup at a shop that has none", SimpleItem{ProductID: second, Quantity: 1}, ErrDeliveryUnavailable)
+}
+
+// A rejected refund does not hold its units. Approved later, it must not add to
+// refunds that gave everything back already.
+func TestRefund_ApprovingARejectedOneCannotExceedOrder(t *testing.T) {
+	f := newRefundFixture(t, "credit_line") // 2 units
+	ctx := context.Background()
+	admin := fxUser(t, f.svc.db, fxUserOpts{Role: "admin"})
+	first, err := f.request(t, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reject := func() {
+		t.Helper()
+		if _, err := f.svc.AdminResolveRefund(ctx, first.ID, RefundStatusRejected, "", admin); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reject()
+	second, err := f.request(t, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.AdminResolveRefund(ctx, second.ID, RefundStatusApproved, "", admin); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := f.svc.AdminResolveRefund(ctx, first.ID, RefundStatusApproved, "", admin); err == nil {
+		t.Errorf("3 units of 2 refunded: %+v", r)
+	}
+	if total := scalar[float64](t, f.svc.db, `SELECT SUM(amount) FROM refunds WHERE status = 'completed'`); total != 24 {
+		t.Errorf("refunded %.2f of 24.00", total)
+	}
+
+	// With room for it, it is approved as before.
+	f = newRefundFixture(t, "credit_line")
+	admin = fxUser(t, f.svc.db, fxUserOpts{Role: "admin"})
+	if first, err = f.request(t, 2); err != nil {
+		t.Fatal(err)
+	}
+	reject()
+	if r, err := f.svc.AdminResolveRefund(ctx, first.ID, RefundStatusApproved, "", admin); err != nil || r.Status != RefundStatusCompleted {
+		t.Errorf("a rejected refund with room: %+v, %v", r, err)
 	}
 }
 

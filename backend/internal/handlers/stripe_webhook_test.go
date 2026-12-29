@@ -13,6 +13,7 @@ import (
 type fakeCardPayments struct {
 	confirmed, failed, expired int
 	confirmErr                 error
+	sessionID                  string
 }
 
 func (f *fakeCardPayments) ConfirmCardPayment(context.Context, int, string) error {
@@ -23,7 +24,8 @@ func (f *fakeCardPayments) MarkCardPaymentAttemptFailed(context.Context, int) er
 	f.failed++
 	return nil
 }
-func (f *fakeCardPayments) ExpireCardCheckout(context.Context, int, string) error {
+func (f *fakeCardPayments) ExpireCardCheckout(_ context.Context, _ int, sessionID string) error {
+	f.sessionID = sessionID
 	f.expired++
 	return nil
 }
@@ -57,7 +59,7 @@ func TestStripeWebhook_Routing(t *testing.T) {
 		{payments.WebhookEvent{Type: "checkout.session.completed", Status: "unpaid"}, 0, 0, 0},
 		{payments.WebhookEvent{Type: "payment_intent.succeeded"}, 1, 0, 0},
 		{payments.WebhookEvent{Type: "payment_intent.payment_failed"}, 0, 1, 0},
-		{payments.WebhookEvent{Type: "checkout.session.expired"}, 0, 0, 1},
+		{payments.WebhookEvent{Type: "checkout.session.expired", SessionID: "cs_1"}, 0, 0, 1},
 		{payments.WebhookEvent{Type: "charge.refunded"}, 0, 0, 0},
 	}
 	for i, c := range cases {
@@ -66,6 +68,9 @@ func TestStripeWebhook_Routing(t *testing.T) {
 		ev.EventID, ev.OrderID = fmt.Sprintf("evt_%d", i), 7
 		if err := NewStripeWebhook(orders, memEventLog{}).Process(context.Background(), &ev); err != nil {
 			t.Fatalf("%s/%s: %v", ev.Type, ev.Status, err)
+		}
+		if orders.sessionID != ev.SessionID {
+			t.Errorf("%s: session %q was not passed on", ev.Type, ev.SessionID)
 		}
 		if orders.confirmed != c.confirm || orders.failed != c.fail || orders.expired != c.exp {
 			t.Errorf("%s/%s: confirm=%d fail=%d expire=%d, want %d/%d/%d", ev.Type, ev.Status,

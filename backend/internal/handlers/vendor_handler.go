@@ -106,9 +106,10 @@ func (h *VendorHandler) GetMyVendorProfile(w http.ResponseWriter, r *http.Reques
 				logger.FromContext(r.Context()).Info("creating missing vendor profile", "user_id", user.ID)
 				err = h.db.QueryRow(`
 					INSERT INTO vendors (user_id, name, contact_name, contact_email, contact_phone, address, status, commission_rate, created_at, updated_at)
-					VALUES ($1, $2, $3, $4, $5, $6, 'pending', 0.10, NOW(), NOW())
+					VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, NOW(), NOW())
 					RETURNING id
-				`, user.ID, user.BusinessName, user.OwnerName, user.Email, user.Phone, user.DeliveryAddress).Scan(&vendorID)
+				`, user.ID, user.BusinessName, user.OwnerName, user.Email, user.Phone, user.DeliveryAddress,
+					core.NewSettingsService(h.db).DefaultCommissionRate()).Scan(&vendorID)
 
 				if err != nil {
 					logger.FromContext(r.Context()).Error("create vendor profile failed", "error", err)
@@ -392,7 +393,7 @@ func productsFromCSV(records [][]string, vendorID int) ([]core.Product, error) {
 			continue
 		}
 		price, err := strconv.ParseFloat(strings.TrimSpace(record[3]), 64)
-		if err != nil || !(price > 0 && price < 1e8) {
+		if err != nil || !(price < 1e8) || core.ToMinorUnits(price) <= 0 {
 			return nil, fmt.Errorf("row %d: %q is not a valid price", i+1, record[3])
 		}
 		stock := 0
@@ -408,8 +409,10 @@ func productsFromCSV(records [][]string, vendorID int) ([]core.Product, error) {
 		}
 		vat := 20.0
 		if len(record) > 7 {
-			if parsed, err := strconv.ParseFloat(record[7], 64); err == nil {
-				vat = parsed
+			if text := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(record[7]), "%")); text != "" {
+				if vat, err = strconv.ParseFloat(text, 64); err != nil || !(vat >= 0 && vat <= 100) {
+					return nil, fmt.Errorf("row %d: %q is not a valid VAT rate", i+1, record[7])
+				}
 			}
 		}
 
@@ -421,6 +424,7 @@ func productsFromCSV(records [][]string, vendorID int) ([]core.Product, error) {
 			UnitPrice:   price,
 			UnitType:    "item",
 			StockQty:    stock,
+			MinOrderQty: 1,
 			Category:    record[5],
 			IsAvailable: true,
 			Barcode:     barcode,

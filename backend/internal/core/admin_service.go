@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/buyinggroup/platform/internal/logger"
@@ -292,7 +293,7 @@ func (s *AdminService) CreateUser(req CreateUserRequest) error {
 			email, password_hash, role, business_name, owner_name, phone, 
 			verification_status, created_at, updated_at
 		) VALUES ($1, $2, $3, $4, $5, $6, 'verified', NOW(), NOW())
-	`, req.Email, string(hashedPassword), req.Role, req.BusinessName, req.OwnerName, req.Phone)
+	`, strings.ToLower(strings.TrimSpace(req.Email)), string(hashedPassword), req.Role, req.BusinessName, req.OwnerName, normalizePhone(req.Phone))
 
 	if err != nil {
 		return fmt.Errorf("failed to create user: %w", err)
@@ -383,7 +384,7 @@ func (s *AdminService) CreateVendor(req CreateVendorRequest) (int, error) {
 			verification_status, created_at, updated_at
 		) VALUES ($1, $2, 'seller', $3, $4, 'verified', NOW(), NOW())
 		RETURNING id
-	`, req.ContactEmail, string(hashedPassword), req.Name, req.ContactName).Scan(&userID)
+	`, strings.ToLower(strings.TrimSpace(req.ContactEmail)), string(hashedPassword), req.Name, req.ContactName).Scan(&userID)
 	if err != nil {
 		return 0, fmt.Errorf("failed to create vendor user: %w", err)
 	}

@@ -54,7 +54,15 @@ export default function AutoPilotPage() {
         }));
 
         const res = await api.reorder.quickOrder(vendorId, orderItems);
-        if (res.success) {
+        if (res.success && res.data?.payment_method === 'card') {
+            // The order is not placed until it is paid.
+            const checkout = await api.createCheckoutSession(res.data.id);
+            if (checkout.success && checkout.data?.checkout_url) {
+                window.location.href = checkout.data.checkout_url;
+                return;
+            }
+            alert('The order waits for payment, but the payment page did not open: ' + (checkout.error || checkout.message));
+        } else if (res.success) {
             // Success message would ideally be a toast
             alert('Order placed successfully! Check your orders page.');
             loadSuggestions(); // Reload

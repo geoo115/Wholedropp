@@ -60,8 +60,7 @@ func (h *PreferencesHandler) GetPreferences(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(prefs)
+	respondJSON(w, http.StatusOK, prefs)
 }
 
 // UpdatePreferences handles PUT /api/user/preferences

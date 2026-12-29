@@ -149,7 +149,12 @@ func (s *OrderService) ConfirmCardPayment(ctx context.Context, orderID int, paym
 		}
 		return fmt.Errorf("%w: order %d, payment intent %s", ErrPaidAfterCancel, orderID, paymentIntent)
 	}
-	if err := s.clearVendorCartTx(ctx, tx, userID, vendorID); err != nil {
+	// Only what was ordered: a quick order did not come from the cart.
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM cart_items
+		WHERE cart_id IN (SELECT id FROM carts WHERE user_id = $1) AND vendor_id = $2
+		  AND product_id IN (SELECT product_id FROM order_items WHERE order_id = $3)
+	`, userID, vendorID, orderID); err != nil {
 		return err
 	}
 	return tx.Commit()

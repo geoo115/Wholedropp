@@ -40,7 +40,10 @@ func TestAdminImportProducts(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, _ = io.WriteString(part, "Name,SKU,Description,Price,Stock,Category\n"+rows)
+		_, _ = io.WriteString(part, "Name,SKU,Description,Price,Stock,Category,Barcode,VAT\n")
+		for _, row := range strings.Split(strings.TrimSuffix(rows, "\n"), "\n") {
+			_, _ = io.WriteString(part, row+strings.Repeat(",", 7-strings.Count(row, ","))+"\n")
+		}
 		_ = mw.Close()
 		req := httptest.NewRequest(http.MethodPost, "/admin/products/import", &form)
 		req.Header.Set("Content-Type", mw.FormDataContentType())
@@ -57,16 +60,34 @@ func TestAdminImportProducts(t *testing.T) {
 		{"no price", "Milk,M1,Fresh,,5,Dairy\n", http.StatusBadRequest, 0},
 		{"a price that is no number", "Milk,M1,Fresh,NaN,5,Dairy\n", http.StatusBadRequest, 0},
 		{"a stock that is no number", "Milk,M1,Fresh,1.50,many,Dairy\n", http.StatusBadRequest, 0},
-		{"good rows, one without a stock", "Milk,M1,Fresh, 12.50 ,5,Dairy\nEggs,E1,,2.50,,Dairy\n", http.StatusCreated, 2},
+		{"a price that rounds to nothing", "Milk,M1,Fresh,0.004,5,Dairy\n", http.StatusBadRequest, 0},
+		{"a VAT rate that is none", "Milk,M1,Fresh,1.50,5,Dairy,,-20\n", http.StatusBadRequest, 0},
+		{"good rows, one without a stock", "Milk,M1,Fresh, 12.50 ,5,Dairy,, 0%\nEggs,E1,,2.50,,Dairy\n", http.StatusCreated, 2},
 		{"a SKU that is there", "Milk,M1,Fresh,12.50,5,Dairy\n", http.StatusBadRequest, 2},
 	} {
 		rec := upload(c.rows)
-		if rec.Code != c.status {
+		if rec.Code != c.status || strings.Contains(rec.Body.String(), "parse CSV") {
 			t.Errorf("%s: status %d, want %d: %s", c.what, rec.Code, c.status, rec.Body)
 		}
 		var n int
 		if err := db.QueryRow(`SELECT COUNT(*) FROM products WHERE vendor_id = $1`, vendorID).Scan(&n); err != nil || n != c.products {
 			t.Errorf("%s: %d products, want %d (%v)", c.what, n, c.products, err)
+		}
+	}
+}
+
+func TestProductsFromCSV_VATAndMinimum(t *testing.T) {
+	rows := [][]string{{"header"}}
+	for _, vat := range []string{"0%", " 0", "5", ""} {
+		rows = append(rows, []string{"Milk", "M", "", "1.50", "5", "Dairy", "", vat})
+	}
+	products, err := productsFromCSV(rows, 1)
+	if err != nil || len(products) != 4 {
+		t.Fatal(products, err)
+	}
+	for i, want := range []float64{0, 0, 5, 20} {
+		if products[i].VATRate != want || products[i].MinOrderQty != 1 {
+			t.Errorf("row %d: VAT %v, minimum %d; want %v and 1", i+1, products[i].VATRate, products[i].MinOrderQty, want)
 		}
 	}
 }

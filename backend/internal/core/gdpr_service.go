@@ -8,12 +8,18 @@ import (
 
 // GDPRService handles GDPR data subject requests
 type GDPRService struct {
-	db *sql.DB
+	db                *sql.DB
+	invalidateSession func(userID int)
 }
 
 // NewGDPRService creates a new GDPRService instance
 func NewGDPRService(db *sql.DB) *GDPRService {
-	return &GDPRService{db: db}
+	return &GDPRService{db: db, invalidateSession: func(int) {}}
+}
+
+// SetSessionInvalidator wires the auth session cache into deletions.
+func (s *GDPRService) SetSessionInvalidator(fn func(userID int)) {
+	s.invalidateSession = fn
 }
 
 // RequestDeletion initiates a GDPR deletion request
@@ -94,6 +100,19 @@ func (s *GDPRService) RequestDeletion(userID int) (*GDPRRequest, error) {
 			return nil, fmt.Errorf("failed to delete from %s: %w", table, err)
 		}
 	}
+	if _, err := tx.Exec(`DELETE FROM driver_locations WHERE driver_id = $1`, userID); err != nil {
+		return nil, fmt.Errorf("failed to delete driver locations: %w", err)
+	}
+
+	// A seller's shop has a copy of the contact details, and nobody runs it any
+	// more. Its name stays: it is on the invoices of the buyers.
+	if _, err := tx.Exec(`
+		UPDATE vendors SET contact_name = NULL, contact_email = NULL, contact_phone = NULL, address = NULL,
+			latitude = NULL, longitude = NULL, status = 'suspended', updated_at = NOW()
+		WHERE user_id = $1
+	`, userID); err != nil {
+		return nil, fmt.Errorf("failed to anonymize the shop: %w", err)
+	}
 
 	// Update the GDPR request status to completed
 	_, err = tx.Exec(`
@@ -109,6 +128,7 @@ func (s *GDPRService) RequestDeletion(userID int) (*GDPRRequest, error) {
 	if err = tx.Commit(); err != nil {
 		return nil, fmt.Errorf("failed to commit transaction: %w", err)
 	}
+	s.invalidateSession(userID) // the cached profile has the personal data too
 
 	request.Status = "completed"
 	now := time.Now()

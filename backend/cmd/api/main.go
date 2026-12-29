@@ -192,6 +192,7 @@ func main() {
 	// Admin service and handler
 	adminService := core.NewAdminService(db.DB())
 	adminService.SetSessionInvalidator(authService.InvalidateSession)
+	gdprService.SetSessionInvalidator(authService.InvalidateSession)
 	adminHandler := handlers.NewAdminHandler(adminService, settingsService)
 
 	payoutService := core.NewPayoutService(db.DB())

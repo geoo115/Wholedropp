@@ -659,6 +659,9 @@ func (s *RefundService) AdminResolveRefund(ctx context.Context, refundID int, st
 	case RefundStatusRejected:
 		refund, err = s.transitionRefund(ctx, refundID, 0, []RefundStatus{RefundStatusPending}, RefundStatusRejected, notes, &processedBy)
 	case RefundStatusApproved:
+		if err := s.checkStillRefundable(ctx, refundID); err != nil {
+			return nil, err
+		}
 		refund, err = s.transitionRefund(ctx, refundID, 0, []RefundStatus{RefundStatusPending, RefundStatusRejected}, RefundStatusProcessing, notes, &processedBy)
 		if err == nil {
 			refund, err = s.settle(ctx, refund)
@@ -671,6 +674,36 @@ func (s *RefundService) AdminResolveRefund(ctx context.Context, refundID int, st
 	}
 	s.logger.LogRefund("admin_resolved", refund.ID, refund.OrderID, refund.Amount, string(refund.Reason))
 	return refund, nil
+}
+
+// checkStillRefundable refuses a refund whose units were refunded by another one
+// in the meantime: a rejected refund does not hold its units.
+func (s *RefundService) checkStillRefundable(ctx context.Context, refundID int) error {
+	var tooMuch bool
+	err := s.db.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM refund_items mine
+			JOIN refunds r ON r.id = mine.refund_id
+			JOIN order_items oi ON oi.order_id = r.order_id AND oi.product_id = mine.product_id
+			CROSS JOIN LATERAL (
+				SELECT COALESCE(SUM(ri.quantity), 0) AS units, COALESCE(SUM(ri.total_price), 0) AS amount
+				FROM refund_items ri JOIN refunds o ON o.id = ri.refund_id
+				WHERE o.order_id = r.order_id AND o.id <> r.id AND ri.product_id = mine.product_id
+				  AND o.status IN ('pending', 'approved', 'processing', 'completed')
+			) others
+			WHERE r.id = $1
+			  AND (others.units + mine.quantity > oi.quantity
+			       OR others.amount + mine.total_price > ROUND(oi.unit_price * oi.quantity * (1 + COALESCE(oi.vat_rate, 20) / 100), 2))
+		)
+	`, refundID).Scan(&tooMuch)
+	if err != nil {
+		return apperrors.Wrap(err, apperrors.ErrDatabase)
+	}
+	if tooMuch {
+		return apperrors.ErrConflict.WithDetails("Other refunds of this order leave less than this one asks for; the buyer has to request a new one")
+	}
+	return nil
 }
 
 // ProcessRefund (admin) finishes an approved refund: it retries the Stripe

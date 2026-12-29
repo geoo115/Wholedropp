@@ -111,7 +111,28 @@ func NewAuthService(db *sql.DB, jwtSecret string, redisCache ...*platformCache.R
 }
 
 func (s *AuthService) sessionCacheKey(userID int) string {
-	return fmt.Sprintf("session:%d", userID)
+	return fmt.Sprintf("session:v2:%d", userID)
+}
+
+// sessionEntry is a cached profile. User leaves its token version out of JSON,
+// and without it every token of a user who once changed the password would be
+// refused, and the tokens from before the change accepted.
+type sessionEntry struct {
+	User         User `json:"user"`
+	TokenVersion int  `json:"token_version"`
+}
+
+func encodeSession(u *User) ([]byte, error) {
+	return json.Marshal(sessionEntry{User: *u, TokenVersion: u.TokenVersion})
+}
+
+func decodeSession(raw []byte) (*User, error) {
+	var e sessionEntry
+	if err := json.Unmarshal(raw, &e); err != nil {
+		return nil, err
+	}
+	e.User.TokenVersion = e.TokenVersion
+	return &e.User, nil
 }
 
 func (s *AuthService) cacheSession(user *User) {
@@ -120,7 +141,7 @@ func (s *AuthService) cacheSession(user *User) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if data, err := json.Marshal(user); err == nil {
+	if data, err := encodeSession(user); err == nil {
 		_ = s.redis.Set(ctx, s.sessionCacheKey(user.ID), data, 5*time.Minute)
 	}
 }
@@ -135,11 +156,8 @@ func (s *AuthService) cachedSession(userID int) (*User, bool) {
 	if err != nil || raw == "" {
 		return nil, false
 	}
-	var u User
-	if err := json.Unmarshal([]byte(raw), &u); err != nil {
-		return nil, false
-	}
-	return &u, true
+	u, err := decodeSession([]byte(raw))
+	return u, err == nil
 }
 
 // InvalidateSession drops the cached profile so the next request reads
@@ -163,7 +181,7 @@ func (s *AuthService) RegisterWithEmail(ctx context.Context, req RegisterRequest
 	req.Email = strings.TrimSpace(strings.ToLower(req.Email))
 	req.BusinessName = sanitizeInput(req.BusinessName)
 	req.OwnerName = sanitizeInput(req.OwnerName)
-	req.Phone = sanitizeInput(req.Phone)
+	req.Phone = normalizePhone(sanitizeInput(req.Phone))
 	req.Address = sanitizeInput(req.Address)
 
 	if req.Email == "" {
@@ -245,7 +263,7 @@ func (s *AuthService) RegisterWithEmail(ctx context.Context, req RegisterRequest
 
 	// Auto-create vendor profile if seller
 	if role == "vendor" {
-		commission := NewSettingsService(s.db).defaultCommissionRate()
+		commission := NewSettingsService(s.db).DefaultCommissionRate()
 		var vendorID int
 		err = s.db.QueryRowContext(ctx, `
 			INSERT INTO vendors (user_id, name, contact_name, contact_email, contact_phone, address, status, commission_rate, created_at, updated_at)
@@ -292,7 +310,7 @@ func (s *AuthService) LoginWithEmail(ctx context.Context, req LoginRequest) (*To
 	var deliveryAddress sql.NullString // Handle nullable delivery_address
 
 	err := s.db.QueryRowContext(ctx, `
-			SELECT id, email, password_hash, phone, business_name, role, verification_status,
+			SELECT id, email, password_hash, COALESCE(phone, ''), COALESCE(business_name, ''), role, verification_status,
 			       credit_limit, credit_used, is_admin, vendor_id, delivery_address, created_at, COALESCE(token_version, 0)
 			FROM users WHERE email = $1 OR email = LOWER($1)
 			ORDER BY (email = $1) DESC LIMIT 1
@@ -501,6 +519,7 @@ const (
 // RequestOTP generates, hashes and stores a one-time code for phone and
 // returns the plaintext so the caller can deliver it.
 func (s *AuthService) RequestOTP(phone string) (string, error) {
+	phone = normalizePhone(phone)
 	otp, err := generateOTP()
 	if err != nil {
 		return "", err
@@ -532,6 +551,7 @@ WHERE otp_codes.created_at < NOW() - make_interval(secs => $4)
 
 // VerifyOTP checks code for phone and, on success, logs the user in.
 func (s *AuthService) VerifyOTP(phone, code string) (*TokenPair, *User, error) {
+	phone = normalizePhone(phone)
 	// Spend one attempt and read the hash in a single statement, so
 	// concurrent guesses cannot exceed maxOTPAttempts.
 	var storedHashedCode string
@@ -565,7 +585,8 @@ RETURNING code
 	err = s.db.QueryRow(`
 SELECT id, phone, COALESCE(business_name, ''), verification_status, credit_limit, credit_used, 
        is_admin, vendor_id, created_at, COALESCE(token_version, 0)
-FROM users WHERE phone = $1
+FROM users WHERE REPLACE(REPLACE(phone, ' ', ''), '-', '') = $1
+ORDER BY (phone = $1) DESC, id LIMIT 1
 `, phone).Scan(&user.ID, &user.Phone, &user.BusinessName, &user.VerificationStatus,
 		&user.CreditLimit, &user.CreditUsed, &user.IsAdmin, &user.VendorID, &user.CreatedAt, &user.TokenVersion)
 
@@ -631,7 +652,7 @@ func (s *AuthService) GetProfile(userID int) (*User, error) {
 	var ownerName sql.NullString       // Handle nullable owner_name
 
 	err := s.db.QueryRow(`
-			SELECT id, email, phone, business_name, owner_name, role, verification_status, credit_limit, credit_used,
+			SELECT id, email, COALESCE(phone, ''), COALESCE(business_name, ''), owner_name, role, verification_status, credit_limit, credit_used,
 			       is_admin, vendor_id, delivery_address, referred_by_vendor_id, created_at, COALESCE(token_version, 0)
 			FROM users WHERE id = $1
 		`, userID).Scan(&user.ID, &user.Email, &user.Phone, &user.BusinessName, &ownerName, &user.Role, &user.VerificationStatus,
@@ -672,7 +693,7 @@ UPDATE users
 SET business_name = $1, owner_name = $2, phone = $3, delivery_address = $4, updated_at = NOW()
 WHERE id = $5
 RETURNING id, email, phone, business_name, owner_name, delivery_address, verification_status, credit_limit, credit_used, is_admin, vendor_id, created_at
-`, businessName, ownerName, phone, address, userID).Scan(
+`, businessName, ownerName, normalizePhone(phone), address, userID).Scan(
 		&user.ID, &user.Email, &user.Phone, &user.BusinessName, &user.OwnerName, &user.DeliveryAddress, &user.VerificationStatus,
 		&user.CreditLimit, &user.CreditUsed, &user.IsAdmin, &user.VendorID, &user.CreatedAt)
 	if err != nil {
@@ -745,7 +766,7 @@ func (s *AuthService) ValidateToken(tokenString string) (*User, error) {
 // AdminListDrivers returns all driver users
 func (s *AuthService) AdminListDrivers(ctx context.Context) ([]User, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, email, phone, business_name, owner_name, role, verification_status
+		SELECT id, email, COALESCE(phone, ''), COALESCE(business_name, ''), COALESCE(owner_name, ''), role, verification_status
 		FROM users
 		WHERE role = 'driver'
 		ORDER BY created_at DESC

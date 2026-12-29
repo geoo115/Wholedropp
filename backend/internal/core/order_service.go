@@ -456,45 +456,24 @@ type SimpleItem struct {
 	Quantity  int
 }
 
-// CreateOrderFromItemList handles one-tap ordering
-//
-// It goes through the cart. When the order is refused, the buyer gets back what
-// they had in it from this vendor.
-func (s *OrderService) CreateOrderFromItemList(ctx context.Context, userID int, vendorID int, items []SimpleItem) (_ *Order, err error) {
-	checkoutReq, err := s.savedCheckout(ctx, userID)
+// CreateOrderFromItemList handles one-tap ordering: it orders the items with the
+// buyer's saved preferences and leaves the cart alone.
+func (s *OrderService) CreateOrderFromItemList(ctx context.Context, userID int, vendorID int, items []SimpleItem) (*Order, error) {
+	req, err := s.savedCheckout(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
-	checkoutReq.VendorID = vendorID
-
-	before, err := s.cartService.vendorItems(ctx, userID, vendorID)
+	req.VendorID = vendorID
+	lines, err := s.priceItems(ctx, vendorID, items)
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		if err == nil {
-			return
-		}
-		if restoreErr := s.cartService.restoreVendorItems(context.WithoutCancel(ctx), userID, vendorID, before); restoreErr != nil {
-			err = errors.Join(err, fmt.Errorf("restore cart: %w", restoreErr))
-		}
-	}()
-
-	// 1. Clear existing items for this vendor
-	if err := s.cartService.ClearVendorItems(ctx, userID, vendorID); err != nil {
-		return nil, fmt.Errorf("failed to clear cart: %w", err)
-	}
-
-	// 2. Add new items
-	for _, item := range items {
-		_, err := s.cartService.AddItem(ctx, userID, item.ProductID, item.VariantID, item.Quantity)
-		if err != nil {
-			return nil, fmt.Errorf("failed to add item %d: %w", item.ProductID, err)
+	for i := range lines {
+		if lines[i].UnitPrice, err = s.cartService.tierPrice(ctx, lines[i].ProductID, lines[i].Quantity, lines[i].UnitPrice); err != nil {
+			return nil, err
 		}
 	}
-
-	// 3. Check out
-	return s.CreateOrderFromCart(ctx, userID, checkoutReq)
+	return s.placeOrder(ctx, userID, req, lines, placeOrderOpts{})
 }
 
 // savedCheckout reads how the buyer wants orders paid and delivered without
@@ -523,8 +502,15 @@ func (s *OrderService) savedCheckout(ctx context.Context, userID int) (CheckoutR
 	default:
 		return req, fmt.Errorf("%w: payment by %q is not possible here", ErrPreferencesNotSet, req.PaymentMethod)
 	}
-	if req.DeliveryMethod == "delivery" && req.DeliveryAddress == "" {
-		return req, fmt.Errorf("%w: no delivery address is saved", ErrPreferencesNotSet)
+	switch req.DeliveryMethod {
+	case "delivery":
+		if req.DeliveryAddress == "" {
+			return req, fmt.Errorf("%w: no delivery address is saved", ErrPreferencesNotSet)
+		}
+	case "collection", "pickup": // the first is the name in the preferences
+		req.DeliveryMethod, req.DeliveryAddress = "pickup", "Pickup" // as the checkout page sends it
+	default:
+		return req, fmt.Errorf("%w: delivery by %q is not possible here", ErrPreferencesNotSet, req.DeliveryMethod)
 	}
 	return req, nil
 }

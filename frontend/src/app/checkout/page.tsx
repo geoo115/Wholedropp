@@ -256,24 +256,8 @@ function CheckoutContent() {
 
       const order = res.data;
 
-      // Save user preferences if requested
-      // Save user preferences if requested
-      if (savePreferences && user) {
-        try {
-          const prefsPayload: UserPreferences = {
-            delivery_method: data.deliveryMethod,
-            payment_method: data.paymentMethod,
-            default_address_id: (typeof selectedAddressId === 'number') ? selectedAddressId : 0
-          };
-
-          await api.user.updatePreferences(prefsPayload);
-          toast.success("Checkout preferences saved");
-        } catch (err) {
-          console.error("Failed to save preferences", err);
-        }
-      }
-
-      // Update user profile or Save Address if requested
+      // Update user profile or Save Address if requested, before the preferences that refer to it
+      let savedAddressId = (typeof selectedAddressId === 'number') ? selectedAddressId : 0;
       if (saveAddress && user && data.deliveryMethod === "delivery" && selectedAddressId === "new") {
         try {
           const newAddress = {
@@ -286,10 +270,28 @@ function CheckoutContent() {
             user_id: user.id
           };
 
-          await (api.user as any).addAddress(newAddress);
+          const added = await (api.user as any).addAddress(newAddress);
+          savedAddressId = added?.data?.data?.id ?? 0;
           toast.success("Address saved to your profile");
         } catch (err) {
           console.error("Failed to save address", err);
+        }
+      }
+
+      // Save user preferences if requested
+      if (savePreferences && user) {
+        try {
+          const prefsPayload: UserPreferences = {
+            delivery_method: data.deliveryMethod,
+            payment_method: data.paymentMethod,
+            default_address_id: savedAddressId
+          };
+
+          const saved = await api.user.updatePreferences(prefsPayload);
+          if (!saved.success) throw new Error(saved.error);
+          toast.success("Checkout preferences saved");
+        } catch (err) {
+          console.error("Failed to save preferences", err);
         }
       }
 

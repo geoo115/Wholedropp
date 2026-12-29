@@ -82,8 +82,8 @@ func (s *SettingsService) GetSettings() (*PlatformSettings, error) {
 	return &settings, nil
 }
 
-// defaultCommissionRate is the percentage a new vendor pays.
-func (s *SettingsService) defaultCommissionRate() float64 {
+// DefaultCommissionRate is the percentage a new vendor pays.
+func (s *SettingsService) DefaultCommissionRate() float64 {
 	settings, err := s.GetSettings()
 	if err != nil {
 		logger.Get().Warn("platform settings not read, using the default commission", "error", err)
