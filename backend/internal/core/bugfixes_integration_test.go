@@ -52,8 +52,10 @@ func TestLogin_EmailStoredWithCapitals(t *testing.T) {
 	if _, err := db.Exec(`UPDATE users SET email = 'Bob@Example.test', phone = NULL WHERE id = $1`, user.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := svc.LoginWithEmail(ctx, LoginRequest{Email: "Bob@Example.test", Password: testPassword}); err != nil {
-		t.Error(err)
+	for _, typed := range []string{"Bob@Example.test", "bob@example.test"} {
+		if _, _, err := svc.LoginWithEmail(ctx, LoginRequest{Email: typed, Password: testPassword}); err != nil {
+			t.Errorf("%s: %v", typed, err)
+		}
 	}
 }
 
@@ -88,9 +90,34 @@ func TestVerifyOTP_OneAccountHoweverThePhoneIsTyped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, got, err := svc.VerifyOTP("+44 7700900777", code)
+	_, got, err := svc.VerifyOTP("07700 900777", code)
 	if err != nil || got.ID != user.ID {
 		t.Errorf("account %+v, %v; want %d", got, err, user.ID)
+	}
+}
+
+// Without a phone nobody logs in by phone: it would open the first account that
+// has none.
+func TestOTP_NoPhoneIsNoAccount(t *testing.T) {
+	svc := NewAuthService(nil, testJWTSecret) // refused before the database
+	for _, phone := range []string{"", "-", " - "} {
+		if _, err := svc.RequestOTP(phone); !errors.Is(err, ErrInvalidPhone) {
+			t.Errorf("RequestOTP(%q): %v", phone, err)
+		}
+		if _, _, err := svc.VerifyOTP(phone, "123456"); !errors.Is(err, ErrInvalidPhone) {
+			t.Errorf("VerifyOTP(%q): %v", phone, err)
+		}
+	}
+}
+
+func TestNormalizePhone(t *testing.T) {
+	for _, typed := range []string{"07700900999", "+447700900999", "447700900999", "00447700900999", "+44 7700-900 999"} {
+		if got := normalizePhone(typed); got != "+447700900999" {
+			t.Errorf("%q -> %q", typed, got)
+		}
+	}
+	if got := normalizePhone("0033 6 12 34 56 78"); got != "+33612345678" {
+		t.Errorf("a French number -> %q", got)
 	}
 }
 
@@ -175,6 +202,9 @@ func TestGDPR_DeletionAndExport(t *testing.T) {
 	if n := scalar[int](t, db, `SELECT COUNT(*) FROM vendors WHERE user_id = $1 AND status = 'suspended' AND concat_ws('', contact_name, contact_email, contact_phone, address) = ''`, user.ID); n != 1 {
 		t.Error("the shop is still open or has the contact details")
 	}
+	if d, err := NewAdminService(db).GetVendorDetail(scalar[int](t, db, `SELECT id FROM vendors WHERE user_id = $1`, user.ID)); err != nil || d.ContactEmail != "" {
+		t.Errorf("the admin page of the shop: %+v, %v", d, err)
+	}
 	if dropped != user.ID {
 		t.Error("the cached session was not dropped")
 	}
@@ -232,6 +262,36 @@ func TestRefund_SameProductTwiceCannotExceedOrder(t *testing.T) {
 	r, err := ask(1, 1)
 	if err != nil || r.Amount != 24 {
 		t.Fatalf("both units in two lines: %+v, %v", r, err)
+	}
+}
+
+// Two lines of one product at two prices (variants, or orders of an earlier
+// version): every unit can be refunded once, at what it cost.
+func TestRefund_ProductInTwoOrderLines(t *testing.T) {
+	f := newRefundFixture(t, "credit_line") // 2 units at 10.00
+	ctx := context.Background()
+	if _, err := f.svc.db.Exec(`INSERT INTO order_items (order_id, product_id, quantity, unit_price, total_price, vat_rate, vat_amount) VALUES ($1, $2, 1, 5, 5, 20, 1)`, f.orderID, f.product); err != nil {
+		t.Fatal(err)
+	}
+	admin := fxUser(t, f.svc.db, fxUserOpts{Role: "admin"})
+	for i, want := range []struct {
+		units  int
+		amount float64
+		order  string
+	}{{2, 24, "delivered"}, {1, 6, "refunded"}} {
+		r, err := f.request(t, want.units)
+		if err != nil || r.Amount != want.amount {
+			t.Fatalf("refund %d: %+v, %v; want %.2f", i+1, r, err, want.amount)
+		}
+		if _, err := f.svc.AdminResolveRefund(ctx, r.ID, RefundStatusApproved, "", admin); err != nil {
+			t.Fatal(err)
+		}
+		if st := scalar[string](t, f.svc.db, `SELECT status FROM orders WHERE id = $1`, f.orderID); st != want.order {
+			t.Errorf("after refund %d the order is %s, want %s", i+1, st, want.order)
+		}
+	}
+	if r, err := f.request(t, 1); err == nil {
+		t.Errorf("a fourth unit of 3: %+v", r)
 	}
 }
 
@@ -408,9 +468,12 @@ func TestQuickOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	second := fxProduct(t, db, vendorID, 5, 5, 20)
-	byCard, err := svc.CreateOrderFromItemList(ctx, buyer, vendorID, []SimpleItem{{ProductID: second, Quantity: 1}})
+	byCard, err := svc.CreateOrderFromItemList(ctx, buyer, vendorID, []SimpleItem{{ProductID: second, Quantity: 1}, {ProductID: inCart, Quantity: 1}, {ProductID: second, Quantity: 1}})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if n := scalar[int](t, db, `SELECT COUNT(*) FROM order_items WHERE order_id = $1 AND product_id = $2 AND quantity = 2`, byCard.ID, second); n != 1 {
+		t.Error("a product named twice is not one line of 2")
 	}
 	if byCard.DeliveryMethod != "pickup" || byCard.PaymentMethod != "card" {
 		t.Errorf("delivery %q, payment %q", byCard.DeliveryMethod, byCard.PaymentMethod)
@@ -456,6 +519,24 @@ func TestRefund_ApprovingARejectedOneCannotExceedOrder(t *testing.T) {
 	}
 	if total := scalar[float64](t, f.svc.db, `SELECT SUM(amount) FROM refunds WHERE status = 'completed'`); total != 24 {
 		t.Errorf("refunded %.2f of 24.00", total)
+	}
+
+	if st := scalar[string](t, f.svc.db, `SELECT status FROM refunds WHERE id = $1`, first.ID); st != "rejected" {
+		t.Errorf("the refused one is %s, want rejected", st)
+	}
+
+	// Stored by an earlier version: one product in two lines, 2 + 2 of 2.
+	f = newRefundFixture(t, "credit_line")
+	twice, err := f.request(t, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.db.Exec(`INSERT INTO refund_items (refund_id, product_id, quantity, unit_price, total_price) VALUES ($1, $2, 2, 10, 24)`, twice.ID, f.product); err != nil {
+		t.Fatal(err)
+	}
+	vendor := scalar[int](t, f.svc.db, `SELECT vendor_id FROM refunds WHERE id = $1`, twice.ID)
+	if r, err := f.svc.ApproveRefund(ctx, vendor, twice.ID, ""); err == nil {
+		t.Errorf("4 units of 2 refunded by the shop: %+v", r)
 	}
 
 	// With room for it, it is approved as before.

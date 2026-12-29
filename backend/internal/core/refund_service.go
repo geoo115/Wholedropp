@@ -166,58 +166,36 @@ func (s *RefundService) CreateRefund(ctx context.Context, userID int, req Refund
 	validatedItems := make([]RefundItem, 0, len(items))
 
 	for _, item := range items {
-		var orderItem struct {
-			ProductID  int
-			Quantity   int
-			UnitPrice  float64
-			TotalPrice float64
-			Name       string
-		}
-
-		var vatRate float64
-		var alreadyRefunded int
-		err := s.db.QueryRowContext(ctx, `
-			SELECT oi.product_id, oi.quantity, oi.unit_price, oi.total_price, p.name, COALESCE(oi.vat_rate, 20),
-			       COALESCE((SELECT SUM(ri.quantity) FROM refund_items ri JOIN refunds r ON r.id = ri.refund_id
-			                 WHERE r.order_id = oi.order_id AND ri.product_id = oi.product_id
-			                   AND r.status IN ('pending', 'approved', 'processing', 'completed')), 0)
-			FROM order_items oi
-			JOIN products p ON oi.product_id = p.id
-			WHERE oi.order_id = $1 AND oi.product_id = $2
-		`, req.OrderID, item.ProductID).Scan(
-			&orderItem.ProductID, &orderItem.Quantity, &orderItem.UnitPrice,
-			&orderItem.TotalPrice, &orderItem.Name, &vatRate, &alreadyRefunded,
-		)
-		if err == sql.ErrNoRows {
-			return nil, apperrors.BadRequestf("Product %d not found in order", item.ProductID)
-		}
+		ordered, name, alreadyRefunded, err := s.orderedUnits(ctx, req.OrderID, item.ProductID)
 		if err != nil {
-			return nil, apperrors.Wrap(err, apperrors.ErrDatabase)
+			return nil, err
+		}
+		if len(ordered) == 0 {
+			return nil, apperrors.BadRequestf("Product %d not found in order", item.ProductID)
 		}
 
 		// Units already refunded (or being refunded) cannot be refunded again.
-		refundable := orderItem.Quantity - alreadyRefunded
+		refundable := -alreadyRefunded
+		for _, l := range ordered {
+			refundable += l.quantity
+		}
 		if item.Quantity > refundable {
 			return nil, apperrors.BadRequestf(
 				"Invalid quantity for product %s: requested %d, refundable %d",
-				orderItem.Name, item.Quantity, refundable,
+				name, item.Quantity, refundable,
 			)
 		}
 
 		// What this refund adds to those before it: rounding the VAT of each
 		// one alone could give back more than was paid.
-		grossP := func(units int) int64 {
-			netP := ToMinorUnits(orderItem.UnitPrice) * int64(units)
-			return netP + MulRatePence(netP, vatRate)
-		}
-		lineP := grossP(alreadyRefunded+item.Quantity) - grossP(alreadyRefunded)
+		lineP := grossPence(ordered, alreadyRefunded+item.Quantity) - grossPence(ordered, alreadyRefunded)
 		totalP += lineP
 		itemTotal := FromMinorUnits(lineP)
 
 		validatedItems = append(validatedItems, RefundItem{
 			ProductID:  item.ProductID,
 			Quantity:   item.Quantity,
-			UnitPrice:  orderItem.UnitPrice,
+			UnitPrice:  ordered[0].unitPrice,
 			TotalPrice: itemTotal,
 		})
 	}
@@ -279,6 +257,56 @@ func (s *RefundService) CreateRefund(ctx context.Context, userID int, req Refund
 	s.logger.LogRefund("created", refund.ID, refund.OrderID, refund.Amount, string(refund.Reason))
 
 	return &refund, nil
+}
+
+// orderedLine is one line of an order. A product has several when it was ordered
+// in several variants, each at its own price.
+type orderedLine struct {
+	quantity  int
+	unitPrice float64
+	vatRate   float64
+}
+
+// orderedUnits returns the lines of an order for one product, the name of the
+// product, and how many of its units open and completed refunds hold.
+func (s *RefundService) orderedUnits(ctx context.Context, orderID, productID int) (lines []orderedLine, name string, refunded int, err error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT oi.quantity, oi.unit_price, COALESCE(oi.vat_rate, 20), p.name,
+		       COALESCE((SELECT SUM(ri.quantity) FROM refund_items ri JOIN refunds r ON r.id = ri.refund_id
+		                 WHERE r.order_id = oi.order_id AND ri.product_id = oi.product_id
+		                   AND r.status IN ('pending', 'approved', 'processing', 'completed')), 0)
+		FROM order_items oi
+		JOIN products p ON oi.product_id = p.id
+		WHERE oi.order_id = $1 AND oi.product_id = $2
+		ORDER BY oi.id
+	`, orderID, productID)
+	if err != nil {
+		return nil, "", 0, apperrors.Wrap(err, apperrors.ErrDatabase)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var l orderedLine
+		if err := rows.Scan(&l.quantity, &l.unitPrice, &l.vatRate, &name, &refunded); err != nil {
+			return nil, "", 0, apperrors.Wrap(err, apperrors.ErrDatabase)
+		}
+		lines = append(lines, l)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, "", 0, apperrors.Wrap(err, apperrors.ErrDatabase)
+	}
+	return lines, name, refunded, nil
+}
+
+// grossPence is what the first units of the lines cost, VAT included.
+func grossPence(lines []orderedLine, units int) int64 {
+	var total int64
+	for _, l := range lines {
+		n := min(units, l.quantity)
+		netP := ToMinorUnits(l.unitPrice) * int64(n)
+		total += netP + MulRatePence(netP, l.vatRate)
+		units -= n
+	}
+	return total
 }
 
 // mergeRefundItems puts the lines of one product together, so that the check
@@ -520,6 +548,9 @@ func (s *RefundService) transitionRefund(ctx context.Context, refundID, vendorID
 		    processed_by = COALESCE($4, processed_by), updated_at = NOW()
 		WHERE id = $1 AND status = ANY($5) AND ($6 = 0 OR vendor_id = $6)
 	`, refundID, to, notes, processedBy, pq.Array(states), vendorID)
+	if isUniqueViolation(err, "one_open_per_order") {
+		return nil, errOpenRefundExists
+	}
 	if err != nil {
 		return nil, apperrors.Wrap(err, apperrors.ErrDatabase)
 	}
@@ -536,6 +567,42 @@ func (s *RefundService) transitionRefund(ctx context.Context, refundID, vendorID
 	return s.getRefundByID(ctx, refundID)
 }
 
+// checkStillRefundable refuses a processing refund that asks for more than the
+// other refunds of its order leave: a rejected one does not hold its units, and
+// older ones may name a product twice. No other refund of the order can be open
+// meanwhile (migration 043).
+func (s *RefundService) checkStillRefundable(ctx context.Context, refund *Refund) error {
+	var tooMuch bool
+	err := s.db.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM (
+				SELECT product_id, SUM(quantity) AS units,
+				       SUM(ROUND(unit_price * quantity * (1 + COALESCE(vat_rate, 20) / 100), 2)) AS paid
+				FROM order_items WHERE order_id = $1 GROUP BY product_id
+			) ordered
+			JOIN (
+				SELECT ri.product_id, SUM(ri.quantity) AS units, SUM(ri.total_price) AS amount,
+				       BOOL_OR(r.id = $2) AS mine
+				FROM refund_items ri JOIN refunds r ON r.id = ri.refund_id
+				WHERE r.order_id = $1 AND r.status IN ('pending', 'approved', 'processing', 'completed')
+				GROUP BY ri.product_id
+			) refunded USING (product_id)
+			WHERE refunded.mine AND (refunded.units > ordered.units OR refunded.amount > ordered.paid)
+		)
+	`, refund.OrderID, refund.ID).Scan(&tooMuch)
+	if err != nil {
+		return apperrors.Wrap(err, apperrors.ErrDatabase)
+	}
+	if !tooMuch {
+		return nil
+	}
+	if _, err := s.transitionRefund(ctx, refund.ID, 0, []RefundStatus{RefundStatusProcessing}, RefundStatusRejected, "", nil); err != nil {
+		return err
+	}
+	return apperrors.ErrConflict.WithDetails("Other refunds of this order leave less than this one asks for; the buyer has to request a new one")
+}
+
 // settle moves the money for a refund this caller has put in
 // 'processing'. BNPL refunds release credit in the same transaction that
 // completes the refund. Card refunds call Stripe outside any transaction
@@ -543,6 +610,9 @@ func (s *RefundService) transitionRefund(ctx context.Context, refundID, vendorID
 // then complete the refund; if Stripe is off or fails the refund goes to
 // 'approved' for ProcessRefund to retry.
 func (s *RefundService) settle(ctx context.Context, refund *Refund) (*Refund, error) {
+	if err := s.checkStillRefundable(ctx, refund); err != nil {
+		return nil, err
+	}
 	var paymentMethod string
 	var paymentIntent sql.NullString
 	if err := s.db.QueryRowContext(ctx, `
@@ -613,8 +683,10 @@ func (s *RefundService) markOrderRefundedIfFullTx(ctx context.Context, tx *sql.T
 	_, err := tx.ExecContext(ctx, `
 		UPDATE orders SET status = 'refunded', updated_at = NOW()
 		WHERE id = $1 AND NOT EXISTS (
-			SELECT 1 FROM order_items oi
-			WHERE oi.order_id = $1 AND oi.quantity > COALESCE((
+			SELECT 1 FROM (
+				SELECT product_id, SUM(quantity) AS quantity FROM order_items WHERE order_id = $1 GROUP BY product_id
+			) oi
+			WHERE oi.quantity > COALESCE((
 				SELECT SUM(ri.quantity) FROM refund_items ri JOIN refunds r ON r.id = ri.refund_id
 				WHERE r.order_id = $1 AND r.status = 'completed' AND ri.product_id = oi.product_id), 0)
 		)
@@ -659,9 +731,6 @@ func (s *RefundService) AdminResolveRefund(ctx context.Context, refundID int, st
 	case RefundStatusRejected:
 		refund, err = s.transitionRefund(ctx, refundID, 0, []RefundStatus{RefundStatusPending}, RefundStatusRejected, notes, &processedBy)
 	case RefundStatusApproved:
-		if err := s.checkStillRefundable(ctx, refundID); err != nil {
-			return nil, err
-		}
 		refund, err = s.transitionRefund(ctx, refundID, 0, []RefundStatus{RefundStatusPending, RefundStatusRejected}, RefundStatusProcessing, notes, &processedBy)
 		if err == nil {
 			refund, err = s.settle(ctx, refund)
@@ -674,36 +743,6 @@ func (s *RefundService) AdminResolveRefund(ctx context.Context, refundID int, st
 	}
 	s.logger.LogRefund("admin_resolved", refund.ID, refund.OrderID, refund.Amount, string(refund.Reason))
 	return refund, nil
-}
-
-// checkStillRefundable refuses a refund whose units were refunded by another one
-// in the meantime: a rejected refund does not hold its units.
-func (s *RefundService) checkStillRefundable(ctx context.Context, refundID int) error {
-	var tooMuch bool
-	err := s.db.QueryRowContext(ctx, `
-		SELECT EXISTS (
-			SELECT 1
-			FROM refund_items mine
-			JOIN refunds r ON r.id = mine.refund_id
-			JOIN order_items oi ON oi.order_id = r.order_id AND oi.product_id = mine.product_id
-			CROSS JOIN LATERAL (
-				SELECT COALESCE(SUM(ri.quantity), 0) AS units, COALESCE(SUM(ri.total_price), 0) AS amount
-				FROM refund_items ri JOIN refunds o ON o.id = ri.refund_id
-				WHERE o.order_id = r.order_id AND o.id <> r.id AND ri.product_id = mine.product_id
-				  AND o.status IN ('pending', 'approved', 'processing', 'completed')
-			) others
-			WHERE r.id = $1
-			  AND (others.units + mine.quantity > oi.quantity
-			       OR others.amount + mine.total_price > ROUND(oi.unit_price * oi.quantity * (1 + COALESCE(oi.vat_rate, 20) / 100), 2))
-		)
-	`, refundID).Scan(&tooMuch)
-	if err != nil {
-		return apperrors.Wrap(err, apperrors.ErrDatabase)
-	}
-	if tooMuch {
-		return apperrors.ErrConflict.WithDetails("Other refunds of this order leave less than this one asks for; the buyer has to request a new one")
-	}
-	return nil
 }
 
 // ProcessRefund (admin) finishes an approved refund: it retries the Stripe

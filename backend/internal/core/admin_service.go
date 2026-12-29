@@ -458,7 +458,7 @@ func (s *AdminService) GetVendorDetail(vendorID int) (*VendorDetail, error) {
 
 	err := s.db.QueryRow(`
 		SELECT 
-			id, name, contact_name, contact_email, contact_phone, address,
+			id, name, COALESCE(contact_name, ''), COALESCE(contact_email, ''), COALESCE(contact_phone, ''), COALESCE(address, ''),
 			commission_rate, min_order_value, delivery_fee, status, rating,
 			is_active, created_at, updated_at
 		FROM vendors

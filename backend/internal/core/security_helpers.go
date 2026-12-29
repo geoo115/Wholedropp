@@ -39,10 +39,31 @@ func isValidEmail(email string) bool {
 	return emailRegex.MatchString(email)
 }
 
-// normalizePhone drops the spaces and dashes that the validator allows, so that
-// one number is one text however it was typed.
+// normalizePhone gives one text for one number however it was typed: without
+// spaces and dashes, and a UK number with +44.
 func normalizePhone(phone string) string {
-	return strings.NewReplacer(" ", "", "-", "").Replace(phone)
+	phone = strings.NewReplacer(" ", "", "-", "").Replace(phone)
+	if rest, ok := strings.CutPrefix(phone, "00"); ok {
+		return "+" + rest
+	}
+	if rest, ok := strings.CutPrefix(phone, "0"); ok {
+		return "+44" + rest
+	}
+	if strings.HasPrefix(phone, "44") && len(phone) == 12 {
+		return "+" + phone
+	}
+	return phone
+}
+
+// phoneSpellings are the texts that a normalised number may be stored as by
+// earlier versions, spaces and dashes left out.
+func phoneSpellings(phone string) []string {
+	digits := strings.TrimPrefix(phone, "+")
+	all := []string{phone, digits, "00" + digits}
+	if national, ok := strings.CutPrefix(phone, "+44"); ok {
+		all = append(all, "0"+national)
+	}
+	return all
 }
 
 // validatePasswordStrength enforces strong password policy

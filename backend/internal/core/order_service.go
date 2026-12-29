@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"strings"
 	"time"
@@ -188,11 +189,22 @@ func (s *OrderService) priceItems(ctx context.Context, vendorID int, items []Sim
 	if len(items) == 0 {
 		return nil, ErrEmptyVendorCart
 	}
-	lines := make([]orderLine, 0, len(items))
+	// One line for each product: limits, volume prices and refunds go by it.
+	merged := make([]SimpleItem, 0, len(items))
+	at := map[int]int{}
 	for _, item := range items {
-		if item.ProductID <= 0 || item.Quantity <= 0 {
+		if item.ProductID <= 0 || item.Quantity <= 0 || item.Quantity > math.MaxInt32 {
 			return nil, ErrInvalidQuantity
 		}
+		if i, ok := at[item.ProductID]; ok {
+			merged[i].Quantity += item.Quantity
+			continue
+		}
+		at[item.ProductID] = len(merged)
+		merged = append(merged, item)
+	}
+	lines := make([]orderLine, 0, len(merged))
+	for _, item := range merged {
 		var price float64
 		var minQty int
 		var maxQty sql.NullInt64

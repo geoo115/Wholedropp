@@ -188,11 +188,11 @@ func (v *Validator) Email(value, field string) *Validator {
 var phoneRegex = regexp.MustCompile(`^\+?[0-9]{10,15}$`)
 
 func (v *Validator) Phone(value, field string) *Validator {
-	value = strings.ReplaceAll(value, " ", "")
-	value = strings.ReplaceAll(value, "-", "")
 	if value == "" {
 		return v
 	}
+	value = strings.ReplaceAll(value, " ", "")
+	value = strings.ReplaceAll(value, "-", "")
 	if !phoneRegex.MatchString(value) {
 		v.errors.Add(field, "must be a valid UK phone number", "phone")
 	}

@@ -70,7 +70,7 @@ func (s *DriverService) GetAvailableJobs(driverID int, radiusKm float64, limit i
 			o.vendor_id,
 			COALESCE(v.name, 'Unknown Vendor') as vendor_name,
 			COALESCE(v.address, '') as vendor_address,
-			COALESCE(v.address, o.delivery_address) as pickup_address,
+			COALESCE(v.address, '') as pickup_address,
 			COALESCE(v.latitude, 0) as pickup_lat,
 			COALESCE(v.longitude, 0) as pickup_lng,
 			COALESCE(o.delivery_address, '') as delivery_address,

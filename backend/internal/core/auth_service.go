@@ -16,6 +16,7 @@ import (
 	"github.com/buyinggroup/platform/internal/logger"
 	platformCache "github.com/buyinggroup/platform/internal/platform/cache"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/lib/pq"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -30,6 +31,7 @@ var (
 	ErrOTPRateLimited   = errors.New("an OTP was sent recently; wait a minute before requesting another")
 	ErrAccountSuspended = errors.New("account suspended")
 	ErrInvalidEmail     = errors.New("invalid email format")
+	ErrInvalidPhone     = errors.New("invalid phone number")
 )
 
 // passwordBcryptCost is used for every password hash (signup and change).
@@ -301,9 +303,8 @@ func (s *AuthService) LoginWithEmail(ctx context.Context, req LoginRequest) (*To
 		return nil, nil, ErrPasswordRequired
 	}
 
-	// Get user by email. Registration stores it in lower case, so the way it
-	// was typed there must work here too; an account that an admin created
-	// keeps its own spelling.
+	// Get user by email, in any spelling: registration stores it in lower case,
+	// older accounts that an admin created have capitals.
 	req.Email = strings.TrimSpace(req.Email)
 	var user User
 	var hashedPassword string
@@ -312,8 +313,8 @@ func (s *AuthService) LoginWithEmail(ctx context.Context, req LoginRequest) (*To
 	err := s.db.QueryRowContext(ctx, `
 			SELECT id, email, password_hash, COALESCE(phone, ''), COALESCE(business_name, ''), role, verification_status,
 			       credit_limit, credit_used, is_admin, vendor_id, delivery_address, created_at, COALESCE(token_version, 0)
-			FROM users WHERE email = $1 OR email = LOWER($1)
-			ORDER BY (email = $1) DESC LIMIT 1
+			FROM users WHERE LOWER(email) = LOWER($1)
+			ORDER BY (email = $1) DESC, id LIMIT 1
 		`, req.Email).Scan(
 		&user.ID, &user.Email, &hashedPassword, &user.Phone, &user.BusinessName, &user.Role,
 		&user.VerificationStatus, &user.CreditLimit, &user.CreditUsed,
@@ -520,6 +521,9 @@ const (
 // returns the plaintext so the caller can deliver it.
 func (s *AuthService) RequestOTP(phone string) (string, error) {
 	phone = normalizePhone(phone)
+	if phone == "" {
+		return "", ErrInvalidPhone // accounts without a phone would match
+	}
 	otp, err := generateOTP()
 	if err != nil {
 		return "", err
@@ -552,6 +556,9 @@ WHERE otp_codes.created_at < NOW() - make_interval(secs => $4)
 // VerifyOTP checks code for phone and, on success, logs the user in.
 func (s *AuthService) VerifyOTP(phone, code string) (*TokenPair, *User, error) {
 	phone = normalizePhone(phone)
+	if phone == "" {
+		return nil, nil, ErrInvalidPhone // accounts without a phone would match
+	}
 	// Spend one attempt and read the hash in a single statement, so
 	// concurrent guesses cannot exceed maxOTPAttempts.
 	var storedHashedCode string
@@ -585,9 +592,9 @@ RETURNING code
 	err = s.db.QueryRow(`
 SELECT id, phone, COALESCE(business_name, ''), verification_status, credit_limit, credit_used, 
        is_admin, vendor_id, created_at, COALESCE(token_version, 0)
-FROM users WHERE REPLACE(REPLACE(phone, ' ', ''), '-', '') = $1
+FROM users WHERE REPLACE(REPLACE(phone, ' ', ''), '-', '') = ANY($2)
 ORDER BY (phone = $1) DESC, id LIMIT 1
-`, phone).Scan(&user.ID, &user.Phone, &user.BusinessName, &user.VerificationStatus,
+`, phone, pq.Array(phoneSpellings(phone))).Scan(&user.ID, &user.Phone, &user.BusinessName, &user.VerificationStatus,
 		&user.CreditLimit, &user.CreditUsed, &user.IsAdmin, &user.VendorID, &user.CreatedAt, &user.TokenVersion)
 
 	if err == sql.ErrNoRows {
