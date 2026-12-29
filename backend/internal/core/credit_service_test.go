@@ -106,7 +106,11 @@ func TestCreditService_CreateInvoice(t *testing.T) {
 	service := NewCreditService(db)
 
 	mock.ExpectBegin()
-	tx, _ := db.Begin()
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }() // an open transaction leaks a goroutine
 
 	userID := 1
 	orderID := 101
@@ -121,6 +125,7 @@ func TestCreditService_CreateInvoice(t *testing.T) {
 	mock.ExpectQuery("INSERT INTO invoices").
 		WithArgs(sqlmock.AnyArg(), userID, orderID, amount, 20.0, expectedTotal, sqlmock.AnyArg()).
 		WillReturnRows(rows)
+	mock.ExpectRollback()
 
 	invoice, err := service.CreateInvoice(context.Background(), tx, userID, orderID, amount, vat)
 
